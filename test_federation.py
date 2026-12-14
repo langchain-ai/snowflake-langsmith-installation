@@ -1,0 +1,546 @@
+import ast
+import json
+import runpy
+import sys
+import tempfile
+import unittest
+from itertools import chain
+from pathlib import Path
+from unittest.mock import MagicMock, call, patch
+
+import link
+import setup
+import snowflake_client
+from stream_query import rows, stream_query
+
+
+def event(name, data):
+    return [b"event: " + name.encode(), b"data: " + data.encode(), b""]
+
+
+def patches(*entries):
+    return event(
+        "data",
+        json.dumps(
+            [dict(zip(("op", "path", "value"), entry)) for entry in entries],
+            ensure_ascii=False,
+        ),
+    )
+
+
+PRINCIPAL = "10290329-0e53-4145-8d8b-e0a1a377916c"
+
+HEADER = patches(("add", "", {"rows": [], "columns": [], "is_truncated": False}))
+BATCH = patches(
+    ("replace", "/columns", [{"name": "city", "data_type": "string"}]),
+    ("add", "/rows/-", ["Zürich"]),
+    ("replace", "/row_count", 1),
+)
+END = event("end", "")
+
+
+class StreamTests(unittest.TestCase):
+    def test_incremental(self):
+        consumed_footer = False
+
+        def footer():
+            nonlocal consumed_footer
+            consumed_footer = True
+            yield from patches(
+                ("replace", "/is_truncated", False),
+                ("replace", "/truncation_reason", None),
+            )
+            yield from END
+
+        results = rows(chain([b": heartbeat", b""], HEADER, BATCH, footer()))
+        self.assertEqual(next(results), ({"city": "Zürich"},))
+        self.assertFalse(consumed_footer)
+        self.assertEqual(list(results), [])
+        self.assertTrue(consumed_footer)
+
+    def test_incomplete_batch(self):
+        with self.assertRaisesRegex(ValueError, "Incomplete LangSmith row batch"):
+            list(rows(HEADER + BATCH + patches(("replace", "/row_count", 2))))
+
+    def test_empty_result(self):
+        self.assertEqual(
+            list(rows(HEADER + patches(("replace", "/is_truncated", False)) + END)), []
+        )
+
+    def test_partial_rows_do_not_turn_failures_into_success(self):
+        for tail, message in [
+            ([], "without end"),
+            (END, "Missing LangSmith query footer"),
+            (
+                event("error", '{"status":504,"detail":"query timed out"}'),
+                "query timed out",
+            ),
+            (
+                patches(
+                    ("replace", "/is_truncated", True),
+                    ("replace", "/truncation_reason", "row_limit"),
+                )
+                + END,
+                "row_limit",
+            ),
+        ]:
+            with self.subTest(message=message):
+                result = rows(HEADER + BATCH + tail)
+                next(result)
+                with self.assertRaisesRegex(ValueError, message):
+                    list(result)
+
+    @patch("stream_query.requests.post")
+    def test_read_only_stream_request(self, post):
+        response = MagicMock(
+            status_code=200, headers={"Content-Type": "application/json"}
+        )
+        post.return_value.__enter__.return_value = response
+        with self.assertRaisesRegex(ValueError, "streaming is not available"):
+            list(
+                stream_query(
+                    "https://ls.example",
+                    {"Authorization": "Bearer test"},
+                    "select 1",
+                    ["p"],
+                )
+            )
+        self.assertEqual(post.call_args.args, ("https://ls.example/v2/sql/query",))
+        kwargs = post.call_args.kwargs
+        self.assertEqual(kwargs["headers"]["Accept"], "text/event-stream")
+        self.assertTrue(kwargs["stream"])
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(kwargs["json"], {"query": "select 1", "project_ids": ["p"]})
+        response.iter_lines.assert_not_called()
+
+
+class HandlerTests(unittest.TestCase):
+    def handlers(self, mode):
+        with (
+            patch.object(setup, "MODE", mode),
+            patch.dict(
+                "os.environ", {"LS_CONNECTOR_HOST": "https://connector.example"}
+            ),
+        ):
+            return setup.setup_statements(redact=True)
+
+    def load_handler(self, sql, handler):
+        statement = next(stmt for stmt in sql if f"HANDLER = '{handler}'" in stmt)
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "_snowflake": MagicMock(
+                        get_generic_secret_string=lambda _: "installation-only"
+                    )
+                },
+            ),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            path = Path(tmp) / "handler.py"
+            source = statement.split("$$")[1]
+            ast.parse(source, feature_version=(3, 11))
+            path.write_text(source)
+            return runpy.run_path(str(path))[handler]
+
+    def test_oauth_wrappers_and_generated_worksheet(self):
+        statements = self.handlers("oauth")
+        wrappers = [
+            s
+            for s in statements
+            if s.startswith("CREATE SECURE FUNCTION " + setup.SCHEMA + ".")
+        ]
+        self.assertEqual(len(wrappers), 4)
+        for sql in wrappers:
+            self.assertIn(
+                "CURRENT_ACCOUNT(), CURRENT_USER(), TO_VARCHAR(CURRENT_SESSION()), UUID_STRING()",
+                sql,
+            )
+            self.assertIn(
+                f"FROM {setup.PRIVATE}.DIRECT_USER_TAGS WHERE OBJECT_NAME COLLATE 'utf8' = CURRENT_USER()",
+                sql,
+            )
+            self.assertNotIn("principal_id", sql.splitlines()[0].lower())
+        with patch.dict(
+            "os.environ",
+            {"SF_FEDERATION_USERS": json.dumps(['Alice."Demo', "O'Brien"])},
+        ):
+            view = next(
+                s for s in self.handlers("oauth") if s.startswith("CREATE SECURE VIEW")
+            )
+        self.assertIn("TAG_REFERENCES('\"Alice.\"\"Demo\"', 'USER')", view)
+        self.assertIn("TAG_REFERENCES('\"O''Brien\"', 'USER')", view)
+        self.assertEqual(view.count("APPLY_METHOD = 'MANUAL'"), 2)
+        self.assertNotIn("CURRENT_USER()", view)
+        self.assertNotIn("x-api-key", "".join(statements))
+        self.assertNotIn("GRANT", "".join(statements))
+
+    @patch("requests.post")
+    def test_session_identity_and_direct_query(self, post):
+        handler = self.load_handler(self.handlers("oauth"), "LangSmith")()
+        broker = MagicMock(status_code=200)
+        broker.json.return_value = {
+            "access_token": "user-only",
+            "workspace_id": "linked-workspace",
+        }
+        api = MagicMock(status_code=200, headers={"Content-Type": "text/event-stream"})
+        api.iter_lines.return_value = (
+            HEADER + BATCH + patches(("replace", "/is_truncated", False)) + END
+        )
+        post.return_value.__enter__.side_effect = [broker, api]
+        sql = "select 'https://other.example'"
+        self.assertEqual(
+            list(handler.process(sql, ["p"], "a", "alice", "123", "nonce", PRINCIPAL)),
+            [({"city": "Zürich"},)],
+        )
+        exchange, query = post.call_args_list
+        self.assertEqual(
+            exchange.args[0], "https://connector.example/snowflake/v1/credential"
+        )
+        self.assertEqual(
+            exchange.kwargs["json"],
+            {
+                "account": "a",
+                "user": "alice",
+                "session": "123",
+                "principal_id": PRINCIPAL,
+            },
+        )
+        self.assertEqual(
+            exchange.kwargs["headers"]["Authorization"], "Bearer installation-only"
+        )
+        self.assertEqual(query.args[0], setup.LS_HOST + "/v2/sql/query")
+        self.assertEqual(
+            query.kwargs["headers"],
+            {
+                "Authorization": "Bearer user-only",
+                "X-Tenant-Id": "linked-workspace",
+                "Accept": "text/event-stream",
+            },
+        )
+        self.assertEqual(query.kwargs["json"], {"query": sql, "project_ids": ["p"]})
+        self.assertTrue(
+            all(not req.kwargs["allow_redirects"] for req in (exchange, query))
+        )
+
+    @patch("requests.post")
+    def test_no_fallback_on_unlinked_or_denied_session(self, post):
+        handler = self.load_handler(self.handlers("oauth"), "LangSmith")()
+        for status, message in [(409, "private link command"), (403, "403")]:
+            with self.subTest(status=status):
+                post.reset_mock()
+                post.return_value.__enter__.return_value.status_code = status
+                with self.assertRaisesRegex(ValueError, message):
+                    list(
+                        handler.process(
+                            "select 1", ["p"], "a", "alice", "123", "nonce", PRINCIPAL
+                        )
+                    )
+                self.assertEqual(post.call_count, 1)
+
+    @patch("requests.post")
+    def test_session_actions_expose_only_user_facing_values(self, post):
+        action = self.load_handler(self.handlers("oauth"), "session_action")
+        response = post.return_value.__enter__.return_value
+        response.status_code = 200
+        for op, reply, expected in [
+            (
+                "connect",
+                {"verification_uri_complete": "https://verify.example"},
+                "https://verify.example",
+            ),
+            ("disconnect", {"disconnected": True}, "Disconnected"),
+        ]:
+            response.json.return_value = {**reply, "access_token": "never-expose"}
+            self.assertEqual(
+                action(op, "a", "alice", "123", "nonce", PRINCIPAL, None), expected
+            )
+            self.assertEqual(
+                post.call_args.args[0], "https://connector.example/snowflake/v1/" + op
+            )
+            self.assertEqual(
+                post.call_args.kwargs["json"],
+                {
+                    "account": "a",
+                    "user": "alice",
+                    "session": "123",
+                    "principal_id": PRINCIPAL,
+                },
+            )
+        with self.assertRaises(ValueError):
+            action("credential", "a", "alice", "123", "nonce", PRINCIPAL, None)
+
+    @patch("requests.post")
+    def test_confirm_binds_code_and_identity_without_exposing_reply(self, post):
+        action = self.load_handler(self.handlers("oauth"), "session_action")
+        response = post.return_value.__enter__.return_value
+        response.status_code = 200
+        response.json.return_value = {"confirmed": True, "access_token": "never-expose"}
+        self.assertEqual(
+            action("confirm", "a", "alice", "123", "nonce", PRINCIPAL, "private-code"),
+            "Confirmed",
+        )
+        self.assertEqual(
+            post.call_args.args, ("https://connector.example/snowflake/v1/confirm",)
+        )
+        self.assertEqual(
+            post.call_args.kwargs["json"],
+            {
+                "account": "a",
+                "user": "alice",
+                "session": "123",
+                "principal_id": PRINCIPAL,
+                "code": "private-code",
+            },
+        )
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        response.json.return_value = {"confirmed": False}
+        with self.assertRaisesRegex(ValueError, "Session confirmation failed"):
+            action("confirm", "a", "alice", "123", "nonce", PRINCIPAL, "private-code")
+        response.status_code = 409
+        response.json.return_value = {
+            "detail": "authorization pending; retry in a few seconds"
+        }
+        self.assertEqual(
+            action("confirm", "a", "alice", "123", "nonce", PRINCIPAL, "private-code"),
+            "Pending",
+        )
+        response.status_code = 403
+        with self.assertRaisesRegex(
+            ValueError, "^LangSmith connector returned HTTP 403$"
+        ):
+            action("confirm", "a", "alice", "456", "nonce", PRINCIPAL, "private-code")
+
+    @patch("link.getpass.getpass", return_value="private-code")
+    def test_smoke_confirm_uses_server_bind_without_displaying_code(self, prompt):
+        cur = MagicMock()
+        cur.fetchone.side_effect = [("Pending",), ("Confirmed",)]
+        with patch("builtins.print") as output, patch("link.time.sleep"):
+            link.confirm(cur)
+        self.assertEqual(
+            cur.execute.call_args_list,
+            [call(f"SELECT {link.SCHEMA}.LANGSMITH_CONFIRM(?)", ("private-code",))] * 2,
+        )
+        output.assert_not_called()
+
+    @patch("link.session")
+    def test_redirected_oauth_link_stops_before_connect(self, connect):
+        with (
+            patch.object(sys.stdout, "isatty", return_value=False),
+            self.assertRaisesRegex(SystemExit, "private.*terminal"),
+        ):
+            link.link()
+        connect.assert_not_called()
+
+    @patch("requests.post")
+    def test_invalid_tag_never_calls_broker(self, post):
+        action = self.load_handler(self.handlers("oauth"), "session_action")
+        for principal in (
+            None,
+            "",
+            "not-a-uuid",
+            "00000000-0000-0000-0000-000000000000",
+        ):
+            with (
+                self.subTest(principal=principal),
+                self.assertRaisesRegex(ValueError, "LS_PRINCIPAL_ID"),
+            ):
+                action(
+                    "connect", "account", 'Alice."Test', "123", "nonce", principal, None
+                )
+        post.assert_not_called()
+
+    def test_refresh_preserves_public_grants_and_reuses_installed_objects(self):
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "LS_CONNECTOR_HOST": "https://connector.example",
+                    "SF_FEDERATION_USERS": '["ANALYST"]',
+                },
+                clear=True,
+            ),
+            patch.object(setup, "MODE", "oauth"),
+        ):
+            statements = setup.setup_statements(refresh=True)
+        for stmt in statements:
+            if stmt.startswith(f"CREATE OR REPLACE SECURE FUNCTION {setup.SCHEMA}."):
+                self.assertIn(" COPY GRANTS", stmt)
+            elif stmt.startswith(
+                (
+                    f"CREATE OR REPLACE SECURE FUNCTION {setup.PRIVATE}.",
+                    f"CREATE OR REPLACE SECURE VIEW {setup.PRIVATE}.",
+                )
+            ):
+                self.assertNotIn(" COPY GRANTS", stmt)
+            else:
+                self.assertTrue(
+                    stmt.startswith(f"DROP FUNCTION IF EXISTS {setup.PRIVATE}.")
+                )
+        with patch.object(setup, "MODE", "shared-key"), self.assertRaises(SystemExit):
+            setup.setup_statements(refresh=True)
+
+    @patch("link.getpass.getpass", return_value="code")
+    @patch("link.session")
+    def test_link_closes_without_querying_or_unlinking(self, connect, prompt):
+        cur = connect.return_value.__enter__.return_value
+        cur.fetchall.return_value = [("https://example.test",)]
+        cur.fetchone.return_value = ("Confirmed",)
+        with (
+            patch.object(sys, "argv", ["link.py", "link"]),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+            patch("builtins.print"),
+        ):
+            link.main()
+        self.assertEqual(
+            [c.args for c in cur.execute.call_args_list],
+            [
+                ("ALTER SESSION SET USE_CACHED_RESULT = FALSE",),
+                (f"SELECT {link.SCHEMA}.LANGSMITH_CONNECT()",),
+                (f"SELECT {link.SCHEMA}.LANGSMITH_CONFIRM(?)", ("code",)),
+            ],
+        )
+        connect.return_value.__exit__.assert_called_once_with(None, None, None)
+
+    @patch("link.session")
+    def test_query_and_unlink_are_separate(self, connect):
+        cur = connect.return_value.__enter__.return_value
+        with (
+            patch("link.test_queries", return_value=[("demo", "SELECT data")]),
+            patch("builtins.print"),
+        ):
+            link.test()
+            self.assertEqual(
+                [c.args[0] for c in cur.execute.call_args_list],
+                [
+                    f"USE SCHEMA {link.SCHEMA}",
+                    "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
+                    "SELECT data",
+                ],
+            )
+            cur.execute.reset_mock()
+            link.unlink()
+            self.assertEqual(
+                [c.args[0] for c in cur.execute.call_args_list],
+                [
+                    "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
+                    f"SELECT {link.SCHEMA}.LANGSMITH_DISCONNECT()",
+                ],
+            )
+
+    def test_explicit_shared_mode_has_no_linking_path(self):
+        statements = self.handlers("shared-key")
+        self.assertNotIn("LS_PRINCIPAL_ID", "".join(statements))
+        self.assertNotIn("LANGSMITH_CONNECT", "".join(statements))
+        self.assertNotIn("LANGSMITH_CONFIRM", "".join(statements))
+        handler = self.load_handler(statements, "LangSmith")()
+        with patch.dict(
+            handler.process.__globals__, {"stream_query": MagicMock(return_value=[])}
+        ) as ns:
+            list(handler.process("select 1", ["p"], "nonce"))
+            self.assertIn("x-api-key", ns["stream_query"].call_args.args[1])
+
+    def test_fresh_and_teardown_preserve_existing_objects(self):
+        for mode in ("oauth", "shared-key"):
+            with self.subTest(mode=mode), patch.object(setup, "MODE", mode):
+                sql = self.handlers(mode)
+                self.assertIn(f"USE DATABASE {setup.DB}", sql)
+                self.assertIn(f"CREATE SCHEMA {setup.PRIVATE}", sql)
+                self.assertFalse(
+                    any(
+                        s.startswith(("CREATE DATABASE", "CREATE OR REPLACE", "DROP "))
+                        for s in sql
+                    )
+                )
+                drops = setup.teardown_statements()
+                self.assertFalse(
+                    any(s.startswith(("DROP DATABASE", "DROP SCHEMA")) for s in drops)
+                )
+                self.assertIn(
+                    f"DROP FUNCTION {setup.SCHEMA}.LANGSMITH_QUERY(STRING, ARRAY);",
+                    drops,
+                )
+
+    @patch("setup.session")
+    def test_future_grants_stop_setup_before_ddl(self, session):
+        cur = session.return_value.__enter__.return_value
+        cur.fetchone.side_effect = [None, ("USAGE",)]
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "LS_CONNECTOR_HOST": "https://connector.example",
+                    "LS_INSTALLATION_SECRET": "test-only",
+                    "SF_FEDERATION_USERS": '["Alice"]',
+                },
+            ),
+            self.assertRaisesRegex(SystemExit, "Future grants"),
+        ):
+            setup.setup()
+        self.assertEqual(
+            [c.args[0].split(" ->> ")[0] for c in cur.execute.call_args_list],
+            [
+                f"SHOW FUTURE GRANTS IN DATABASE {setup.DB}",
+                f"SHOW FUTURE GRANTS IN SCHEMA {setup.SCHEMA}",
+            ],
+        )
+
+    def test_analyst_connection_methods_and_session_privileges(self):
+        for settings, expected in (
+            (
+                {"SNOWFLAKE_MFA": "1", "SNOWFLAKE_PASSWORD": "pw"},
+                {"password": "pw", "passcode": "code"},
+            ),
+            ({"SNOWFLAKE_MFA": "0", "SNOWFLAKE_PASSWORD": "pat"}, {"password": "pat"}),
+            (
+                {"SNOWFLAKE_MFA": "1", "SNOWFLAKE_AUTHENTICATOR": "externalbrowser"},
+                {"authenticator": "externalbrowser"},
+            ),
+        ):
+            sf = MagicMock()
+            with (
+                self.subTest(method=expected),
+                patch.dict(
+                    sys.modules, {"snowflake": sf, "snowflake.connector": sf.connector}
+                ),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "SNOWFLAKE_ACCOUNT": "a",
+                        "SNOWFLAKE_USER": "u",
+                        "SNOWFLAKE_ROLE": "ANALYST",
+                        "SNOWFLAKE_WAREHOUSE": "wh",
+                        "SF_TEST_DATABASE": "db",
+                        **settings,
+                    },
+                    clear=True,
+                ),
+                patch("getpass.getpass", return_value="code") as prompt,
+                snowflake_client.session(analyst=True) as cur,
+            ):
+                args = sf.connector.connect.call_args.kwargs
+                self.assertEqual(
+                    {
+                        k: args[k]
+                        for k in ("password", "passcode", "authenticator")
+                        if k in args
+                    },
+                    expected,
+                )
+                self.assertEqual(args["role"], "ANALYST")
+                self.assertEqual(args["paramstyle"], "qmark")
+                cur.execute.assert_called_once_with("USE SECONDARY ROLES NONE")
+                self.assertEqual(prompt.called, "passcode" in expected)
+            sf.connector.connect.return_value.close.assert_called_once_with()
+
+    def test_analysts_cannot_default_to_or_select_accountadmin(self):
+        for values in ({}, {"SNOWFLAKE_ROLE": '"AccountAdmin"'}):
+            with (
+                self.subTest(values=values),
+                patch.dict("os.environ", values, clear=True),
+                self.assertRaises(SystemExit),
+                snowflake_client.session(analyst=True),
+            ):
+                self.fail("Should not connect with an absent or administrator role")

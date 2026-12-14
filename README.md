@@ -1,2 +1,148 @@
-# snowflake-langsmith-installation
-Installer and demo for querying live LangSmith traces from Snowflake.
+# Query LangSmith from Snowflake
+
+Run read-only LangSmith SQL and join the results with warehouse tables without copying the underlying traces. The default **OAuth** installation uses each analyst’s LangSmith permissions. Snowflake privileges grant access to the function, not to LangSmith projects.
+
+## Install (Snowflake administrator)
+
+1. A LangSmith workspace integration manager registers **one installation for one account and one workspace**. Independently verify the recipient is the authorized Snowflake administrator through your organization’s established directory or approval process. The administrator checks `SELECT CURRENT_ACCOUNT()` in the target account. Both parties verify the organization, workspace and region in trusted LangSmith settings. Check the connector, API and browser sign-in origins against the regional operator’s approved endpoints, not URLs in a handoff message. Stop on any mismatch. Enable the SQL API in the verified workspace. Ask your regional operator for the connector runbook.
+2. Transfer the one-time installation credential **only to that verified administrator through an approved, access-controlled secret manager**. Never send it in chat, email, tickets, screenshots or worksheets. If exposed or misdelivered, disable that installation and obtain a new credential. Inject it directly as `LS_INSTALLATION_SECRET` in a private admin client; do not put it in `.env` or shell history. Set `LS_CONNECTOR_HOST` and `LS_HOST` to the verified origins.
+3. Set `SF_TEST_DATABASE` to an **existing database** with a `PUBLIC` schema. The examples use `LANGSMITH_TEST`; substitute your actual name throughout. Reserve a **new** `LANGSMITH_PRIVATE` schema, the documented public object names/signatures, and a unique account-level `SF_INTEGRATION_NAME`. The installer does not create or replace the database, reuse an existing private schema, or overwrite name collisions. Snowflake DDL commits per statement: after a collision, inspect what was actually created; never run blanket cleanup. If the database already hosts this OAuth installation, use **refresh** below instead. When migrating, revoke grants to the old shared-key function and retire its key separately; otherwise callers can still query through it.
+4. Copy [env.example](env.example) to `.env` for non-secret settings. Use a role authorized to see **all** grants (including future grants) and create the required objects. Review database and `PUBLIC` schema owners, existing and inherited grants, and future grants **before** installation. Only trusted admins may control the private schema, identity tag, wrappers, or integration. Setup permits future table grants (it creates no tables), but conservatively rejects other future grants reported for the database or `PUBLIC` schema (also `LANGSMITH_PRIVATE` for refresh); do not remove grants needed by other workloads to make setup pass. Choose a different existing database instead. Supply `LS_INSTALLATION_SECRET` and Snowflake credentials through your local secret manager. Set `SF_FEDERATION_USERS` to a JSON list of the exact, existing Snowflake user object names to enable (for example `["ANALYST_ONE","Analyst.Two"]`). Run:
+
+```bash
+uv run --no-project --with-requirements requirements.txt setup.py install
+```
+
+[setup.sql](setup.sql) and `setup.py print-sql` are redacted **review references**. Do not substitute real credentials in a worksheet. Before installing, verify history and logging controls. Inspect effective grants immediately after install and before linking anyone.
+
+**Snowflake sign-in:** `SNOWFLAKE_MFA=1` prompts for an authenticator-app passcode with password auth; it does not enable MFA or satisfy every account policy. If using browser SSO, set `SNOWFLAKE_AUTHENTICATOR=externalbrowser`; Snowflake or your IdP handles any MFA and the CLI does not ask for a password or passcode. For an approved [Snowflake programmatic access token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens), supply it as `SNOWFLAKE_PASSWORD` and set `SNOWFLAKE_MFA=0`; for password-only auth, use that setting only if account policy permits. Unset `SNOWFLAKE_PASSCODE` when not using passcodes. Snowflake sign-in is separate from the analyst’s LangSmith browser approval.
+
+### Existing OAuth installation: refresh in place
+
+Deploy the regional connector and ingress serving `/snowflake/v1/{connect,confirm,credential,disconnect}` first. If the connector origin is changing, have the administrator verify and update the installation’s egress allowlist before refreshing; do not widen access to unrelated hosts. Legacy session links are not migrated. **Do not run setup or teardown on the installed database.** Use a maintenance window; DDL commits per statement. Remove non-canary access before starting. If a step fails, keep access restricted, fix it, and repeat the refresh. Verify `SF_TEST_DATABASE`, `SF_INTEGRATION_NAME`, `LS_HOST`, and `LS_CONNECTOR_HOST` against the existing OAuth installation (never target unrelated objects or a shared-key installation).
+
+Fresh installations already have the tag. Only for an older OAuth installation missing the tag, as the trusted owner create it once in the **installed database** (examples use `LANGSMITH_TEST`). If it already exists, verify its owner, grants and associations; **never replace** it:
+
+```sql
+CREATE TAG LANGSMITH_TEST.PUBLIC.LS_PRINCIPAL_ID;
+```
+
+From this directory with that installation's existing owner role and settings:
+
+```bash
+LS_AUTH_MODE=oauth uv run --no-project --with-requirements requirements.txt setup.py refresh
+```
+
+Refresh reuses the existing network rule, secret and integration without reading or rotating the secret. It replaces the four public entry points with `COPY GRANTS`, installs the new private helpers, then removes only their obsolete overloads. It does not drop the database or touch its tables. Audit effective grants again before enabling access.
+
+### Provision one Snowflake user
+
+Object tagging must be supported in the target account. Only trusted administrators may create/replace the tag or assign its values, including via global or inherited `APPLY TAG`. Do not tag the account, use an inherited tag, or grant analysts tag administration. The identifier is not a credential, but its integrity is security-critical. For **each new Snowflake user object**, including a recreated username, generate a fresh UUID and assign it directly to that user. Do not copy values between users or from an old user; preserve the same value for the lifetime of the same user object. Check the target user and current association before assigning; rotating the tag breaks the link. A Snowflake administrator can use:
+
+```sql
+SELECT UUID_STRING();
+ALTER USER "Exact.User@Example.com" SET TAG LANGSMITH_TEST.PUBLIC.LS_PRINCIPAL_ID = '<fresh UUID returned above>';
+```
+
+Use the actual object name (not login alias), exact case and SQL double-quote escaping. On every OAuth setup or refresh, specify the full `SF_FEDERATION_USERS` list. Adding or removing users requires an admin refresh. The owner-only secure view looks up [TAG_REFERENCES](https://docs.snowflake.com/en/sql-reference/functions/tag_references) with a literal quoted object name for each listed user; the wrappers select only the row for the actual `CURRENT_USER()`. The view matches the exact object name, installed tag and `MANUAL` assignment. Missing, inherited, legacy (`NONE`/NULL), invalid or inaccessible tags cannot be used. If the lookup is not supported under the canary role, stop: do not grant wider metadata or private-helper access to make it work.
+
+### Grant preflight
+
+Review effective grants, inherited and secondary roles, `PUBLIC`, and future grants in the target database and both schemas. Inspect who can alter wrappers/helpers, read or use the secret, use the integration or create functions: these privileges must remain with trusted administrators, never analysts. Restrict query/result and bind-value history to authorized operators; disable access to bind values (`ALLOW_BIND_VALUES_ACCESS`) and turn off client debug logs, terminal recording and diagnostic/request-body capture that can collect links or bindings. Verify those controls with the actual client and account. If they cannot be verified, **do not enable linking**.
+
+Grant only these entry points to a restricted **canary role** for the live two-user check below, in addition to warehouse access. Expand access only after the check passes:
+
+```sql
+GRANT USAGE ON DATABASE LANGSMITH_TEST TO ROLE federation_canary;
+GRANT USAGE ON SCHEMA LANGSMITH_TEST.PUBLIC TO ROLE federation_canary;
+GRANT USAGE ON FUNCTION LANGSMITH_TEST.PUBLIC.LANGSMITH_CONNECT() TO ROLE federation_canary;
+GRANT USAGE ON FUNCTION LANGSMITH_TEST.PUBLIC.LANGSMITH_CONFIRM(STRING) TO ROLE federation_canary;
+GRANT USAGE ON FUNCTION LANGSMITH_TEST.PUBLIC.LANGSMITH_QUERY(STRING, ARRAY) TO ROLE federation_canary;
+GRANT USAGE ON FUNCTION LANGSMITH_TEST.PUBLIC.LANGSMITH_DISCONNECT() TO ROLE federation_canary;
+```
+
+**Keep `LANGSMITH_PRIVATE` owner-only.** Do not grant analysts or PUBLIC usage, create, ownership, secret access, integration access, or broad/future grants on the private schema or its objects. Private Python handlers accept identity arguments only from trusted SQL wrappers, which derive account, user, session and the protected principal UUID from Snowflake. Do not grant anyone the ability to replace either layer or change its destinations.
+
+## Query (analyst)
+
+In a **separate analyst checkout and process**, copy [analyst.env.example](analyst.env.example) to `.env.analyst`. Set your own Snowflake account, user, explicitly assigned non-admin role, warehouse and the installed database. Use your own Snowflake sign-in method as described above. Do not copy the admin `.env`, export an installer credential, or share an installer shell. `link.py` does not load the installer file; it disables secondary roles for its connection.
+
+Start linking **only in a private, unrecorded client that supports server-side parameter binding**, such as `link.py link` in an interactive terminal. Set `SNOWFLAKE_ROLE` to the canary or analyst role, not the installation role. Never start in a worksheet and finish in another client: the browser approval must return to the original session. Do not use shared accounts, pooled sessions, client-side parameter substitution or redirected output.
+
+1. In that client select `LANGSMITH_TEST.PUBLIC`, set `USE_CACHED_RESULT=FALSE` for the session, and execute `SELECT LANGSMITH_CONNECT()`. Open only the link you requested. Verify the regional sign-in host, organization and workspace before authorizing as yourself. Do not share the link.
+2. Enter the short-lived, single-use browser code at the client’s hidden prompt. On the same connection the Python connector (`paramstyle="qmark"`) calls `cur.execute("SELECT LANGSMITH_TEST.PUBLIC.LANGSMITH_CONFIRM(?)", (code,))`. Browser approval alone does not enable queries. Never enter someone else’s code or put a code in SQL text, a worksheet, a URL or a shell command. Binding keeps it out of SQL text but does not hide it from all privileged history or diagnostics.
+3. After `Confirmed`, close the linking client. The **same tagged user and installation** can use the link from another Snowflake session. By default, you must link again after **30 days without successful credential use** or **90 days from browser approval**, whichever comes first. A query that obtains a credential from the connector resets only the idle timer; opening a worksheet or viewing cached results does not. Regional limits may be shorter. Existing eight-hour approvals keep their original deadline. Run these commands in separate invocations under the analyst role (`LS_PROJECT_ID` is needed for `test` only):
+
+```bash
+uv run --no-project --with-requirements requirements.txt link.py link
+uv run --no-project --with-requirements requirements.txt link.py test
+```
+
+`link` performs only connect/confirm and closes without querying or disconnecting. `test` runs example queries and never changes a link, even on query failure. In a fresh Snowflake or Hex SQL session, disable cached-result reuse (`ALTER SESSION SET USE_CACHED_RESULT = FALSE`) and check `SELECT CURRENT_ACCOUNT(), CURRENT_USER(), CURRENT_ROLE()` before running:
+
+```sql
+SELECT data:name::string AS name, data:runs::int AS runs
+FROM TABLE(LANGSMITH_TEST.PUBLIC.LANGSMITH_QUERY(
+  'SELECT name, count(*) AS runs FROM runs
+   WHERE start_time >= now() - INTERVAL ''7 days'' GROUP BY 1 ORDER BY 2 DESC LIMIT 20',
+  ARRAY_CONSTRUCT('<project-uuid>')));
+```
+
+Hex must use **per-user Snowflake authentication** to the same account as the CLI. A shared service user or pooled identity cannot represent an individual analyst. Disable tool-side result caching/sharing for the canary; unlinking cannot erase stored results. SQL and result rows go directly between Snowflake and the LangSmith SQL API, not through the connector. The SQL API authorizes project access with the user's token and the connector-selected workspace; there is no shared-key fallback.
+
+To revoke the active link for all sessions of this principal, run this in a separate invocation or call `SELECT LANGSMITH_TEST.PUBLIC.LANGSMITH_DISCONNECT()` from any session of the same tagged user:
+
+```bash
+uv run --no-project --with-requirements requirements.txt link.py unlink
+```
+
+### Live acceptance gate
+
+Use two **distinct, non-admin Snowflake logins** with distinct UUIDs (and two LangSmith users with different project access). Under their real effective roles:
+
+1. Check that neither can call a private helper, read/use the secret, replace a wrapper, or assign/copy the protected tag. Before tagging, check an untagged user cannot link or query.
+2. From an unlinked user, check browser approval without confirmation cannot query. Confirmation must fail on another session, another user, and on replay. Complete confirmation only on the original connection using the bound hidden code.
+3. Close the linking connection. In a new worksheet or per-user Hex connection as the same user, verify the permitted project is readable. Another Snowflake user must not inherit the grant, even for identical SQL. Link that second user to their own LangSmith account and verify that denied projects remain denied.
+4. Unlink from a new session and verify another session of that principal can no longer query; the other user must be unaffected. Verify expiration fails closed and fresh linking restores access. For a disposable canary, recreate its username and assign a **new** UUID: no old grant may work. Do not recreate a real analyst’s account for a test.
+
+Record pass/fail without links, codes, tokens or trace data. Keep access restricted if any check fails.
+
+### Offboarding and incident response
+
+Unlink while signed in as that user when possible. Disable the Snowflake user to prevent new sign-ins, revoke the applicable direct and inherited role grants, **terminate existing Snowflake sessions**, and cancel active Snowflake statements if needed. Remove LangSmith workspace/project access and revoke LangSmith grants as appropriate. Disable the installation if its credential or trusted administrator is compromised. Disconnecting or disabling future issuance does not recall an issued bearer immediately, erase returned data, or guarantee cancellation of a query already running in LangSmith.
+
+### Streaming and limits
+
+The handler requests `text/event-stream` and maps each appended row to a Snowflake VARIANT using the current column names. It does not collect all result rows. Heartbeats are not rows. A server error, incomplete stream or truncated result fails the statement rather than treating a partial aggregate as complete. Streaming does not remove the server’s default 1,000-row / ~10 MB limits or guarantee the worksheet displays rows before the statement completes. Use distinct column aliases and put filters, time bounds, aggregates and limits in the **inner LangSmith SQL**: Snowflake cannot push predicates through the function.
+
+### Isolated shared-key demo (opt in)
+
+For a single-user demo without a connector, install in a separate existing database with unused installation object names with `LS_AUTH_MODE=shared-key` and supply `LS_API_KEY` (and `LS_TENANT_ID` for an org-scoped key). Only the query entry point is installed. Everyone with its usage privilege gets the key’s LangSmith access; do not use this mode for per-user federation. `setup.py preflight` tests the key against the streaming endpoint before setup.
+
+## Northwind demo
+
+A fictional outdoor-gear retailer, Northwind Outfitters, with a shopping assistant and a support agent. [`northwind_demo.py`](northwind_demo.py) generates 150 customers and writes matching data to both sides, joined on `customer_id`, `ticket_id`, and session IDs:
+
+- **LangSmith:** ~2,500 traces (~9,000 runs) plus feedback, sent to a new project `northwind-demo-<timestamp>`.
+- **Snowflake:** `northwind_snowflake_setup.sql` creates `CUSTOMERS`, `ORDERS`, `TICKETS`, `MODEL_PRICING`, and live views over LangSmith (`LS_LLM_USAGE`, `LS_CUSTOMER_EXPERIENCE`, `LS_FEEDBACK`, `LS_SHOPPING_SESSIONS`, `LS_SUPPORT_TICKETS`) in a new `NORTHWIND_<timestamp>` schema in `SF_TEST_DATABASE`, leaving existing demo data untouched.
+
+The data has planted patterns that the four queries in `northwind_demo_queries.sql` rediscover:
+
+1. **Agent unit economics:** power users whose LLM spend exceeds their revenue.
+2. **Agent quality vs churn:** churned members had worse agent experiences; 2b lists active members likely to churn next.
+3. **Prompt v1 vs v2:** v2 wins on evals and cost but loses on revenue.
+4. **Support deflection in dollars,** by topic.
+
+Run it after the one-time setup:
+
+```bash
+uv run --no-project --with-requirements requirements.txt northwind_demo.py   # inject LS_API_KEY separately; uses LS_HOST and SF_TEST_DATABASE from .env
+```
+
+Wait ~2 minutes, execute `northwind_snowflake_setup.sql` with a separately authorized demo role (stop on the first error; do not grant analysts setup privileges) (the last statement should count ~140–150 customers with traces), then run each query in `northwind_demo_queries.sql` on its own. `--dry-run` writes the SQL files without sending traces.
+
+**The demo expires.** LangSmith only accepts traces from the last 24 hours, so the script backdates them by under a day, and the views look back 14 days. Once the traces age out or retention deletes them (about 14 days on dev), the views return nothing. Rerun the script and the new `northwind_snowflake_setup.sql` before demoing; the views embed the new project ID.
+
+## Teardown
+
+Unlink active principals and decommission the installation credential at the connector (or revoke the shared demo key in LangSmith). From the admin checkout, run `uv run --no-project setup.py print-teardown` to **print, not execute**, the mode-specific cleanup SQL. [teardown.sql](teardown.sql) shows the OAuth defaults. Verify the installed names, ownership, tag assignments and dependencies, then execute **only individual statements for objects that belong exclusively to this installation**. Unset the tag on provisioned users before dropping it. If installation stopped part-way, do not use the list blindly. The database, both schemas, Northwind data and unrelated objects are left intact; an administrator can separately inspect and remove an empty installation-owned private schema when appropriate.
