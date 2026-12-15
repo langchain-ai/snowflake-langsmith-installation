@@ -4,18 +4,40 @@ Run read-only LangSmith SQL and join the results with warehouse tables without c
 
 ## Install (Snowflake administrator)
 
-1. A LangSmith workspace integration manager registers **one installation for one account and one workspace**. Independently verify the recipient is the authorized Snowflake administrator through your organization’s established directory or approval process. The administrator checks `SELECT CURRENT_ACCOUNT()` in the target account. Both parties verify the organization, workspace and region in trusted LangSmith settings. Check the connector, API and browser sign-in origins against the regional operator’s approved endpoints, not URLs in a handoff message. Stop on any mismatch. Enable the SQL API in the verified workspace. Ask your regional operator for the connector runbook.
-2. Transfer the one-time installation credential **only to that verified administrator through an approved, access-controlled secret manager**. Never send it in chat, email, tickets, screenshots or worksheets. If exposed or misdelivered, disable that installation and obtain a new credential. Inject it directly as `LS_INSTALLATION_SECRET` in a private admin client; do not put it in `.env` or shell history. Set `LS_CONNECTOR_HOST` and `LS_HOST` to the verified origins.
-3. Set `SF_TEST_DATABASE` to an **existing database** with a `PUBLIC` schema. The examples use `LANGSMITH_TEST`; substitute your actual name throughout. Reserve a **new** `LANGSMITH_PRIVATE` schema, the documented public object names/signatures, and a unique account-level `SF_INTEGRATION_NAME`. The installer does not create or replace the database, reuse an existing private schema, or overwrite name collisions. Snowflake DDL commits per statement: after a collision, inspect what was actually created; never run blanket cleanup. If the database already hosts this OAuth installation, use **refresh** below instead. When migrating, revoke grants to the old shared-key function and retire its key separately; otherwise callers can still query through it.
-4. Copy [env.example](env.example) to `.env` for non-secret settings. Use a role authorized to see **all** grants (including future grants) and create the required objects. Review database and `PUBLIC` schema owners, existing and inherited grants, and future grants **before** installation. Only trusted admins may control the private schema, identity tag, wrappers, or integration. Setup permits future table grants (it creates no tables), but conservatively rejects other future grants reported for the database or `PUBLIC` schema (also `LANGSMITH_PRIVATE` for refresh); do not remove grants needed by other workloads to make setup pass. Choose a different existing database instead. Supply `LS_INSTALLATION_SECRET` and Snowflake credentials through your local secret manager. Set `SF_FEDERATION_USERS` to a JSON list of the exact, existing Snowflake user object names to enable (for example `["ANALYST_ONE","Analyst.Two"]`). Run:
+From the installer checkout, start the wizard in a private terminal:
 
 ```bash
-uv run --no-project --with-requirements requirements.txt setup.py install
+uv run --python 3.14 --no-project --with-requirements requirements.txt setup.py install
 ```
 
-[setup.sql](setup.sql) and `setup.py print-sql` are redacted **review references**. Do not substitute real credentials in a worksheet. Before installing, verify history and logging controls. Inspect effective grants immediately after install and before linking anyone.
+The wizard reads your answers from the terminal. Press Enter to accept a displayed default. It hides passwords, passcodes, access tokens and installation secrets as you type. Your answers stay out of local settings files. The LangSmith credential is stored in the installation’s private Snowflake secret.
 
-**Snowflake sign-in:** `SNOWFLAKE_MFA=1` prompts for an authenticator-app passcode with password auth; it does not enable MFA or satisfy every account policy. If using browser SSO, set `SNOWFLAKE_AUTHENTICATOR=externalbrowser`; Snowflake or your IdP handles any MFA and the CLI does not ask for a password or passcode. For an approved [Snowflake programmatic access token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens), supply it as `SNOWFLAKE_PASSWORD` and set `SNOWFLAKE_MFA=0`; for password-only auth, use that setting only if account policy permits. Unset `SNOWFLAKE_PASSCODE` when not using passcodes. Snowflake sign-in is separate from the analyst’s LangSmith browser approval.
+**Before you start**
+
+- A LangSmith workspace integration manager registers one installation for one Snowflake account and one workspace, enables the workspace SQL API, and verifies the administrator through your organization’s directory or approval process. Check the account locator with `SELECT CURRENT_ACCOUNT()`. Verify the organization, workspace, region, and connector, API and browser sign-in origins with the regional operator using trusted LangSmith settings.
+- Transfer the installation credential to that administrator through an approved, access-controlled secret manager. Enter it at the hidden prompt. Keep it out of chat, email, tickets, screenshots, worksheets and shell history. If exposed or misdelivered, disable that installation and obtain a fresh credential.
+- Choose an existing database with a `PUBLIC` schema. Reserve a new `LANGSMITH_PRIVATE` schema, unused public object names and a unique account-level integration name. Use a role authorized to see **all** grants and create the required objects. Review database and schema owners, inherited grants, future grants and history/logging controls. Only trusted admins should control the private schema, identity tag, wrappers and integration.
+
+| Wizard step | What you’ll do |
+| --- | --- |
+| 1. Snowflake connection | Enter the account identifier, username, installer role and warehouse. Choose browser SSO, password with an MFA code, password, or a programmatic access token. The wizard verifies the session and shows the Snowflake identity. |
+| 2. LangSmith configuration | Verify the regional API origin. For per-user OAuth, enter the connector origin, exact Snowflake user object names (one per line), and installation secret. The isolated shared-key demo asks for an API key and an optional workspace UUID. |
+| 3. Review installation | Select the existing database and new integration, then review the account, role, warehouse, target objects and LangSmith settings. Type `y` to authorize installation. Enter cancels. |
+| 4. Installing | Follow each successful Snowflake statement. The summary identifies the public query function. Inspect effective grants before provisioning users or linking an analyst. |
+
+Snowflake commits each DDL statement individually. If a step fails, inspect which objects were created before retrying or cleaning up. The installer checks future grants on the database and `PUBLIC` schema and permits only future table grants. Choose another isolated database if the check fails. Keep grants needed by other workloads in place. For an existing OAuth installation, use **refresh** below. When migrating from shared-key, revoke access to the old function and retire its key separately.
+
+[setup.sql](setup.sql) and `setup.py print-sql` provide redacted SQL for review. Never substitute real credentials into a worksheet. To turn off terminal color, set `NO_COLOR=1`.
+
+### Unattended installation
+
+```bash
+uv run --python 3.14 --no-project --with-requirements requirements.txt setup.py install --non-interactive
+```
+
+Use [env.example](env.example) for the setting names. Supply values as environment variables or copy non-secret settings to an optional `.env`. Exported values take precedence. Inject Snowflake and LangSmith credentials from your secret manager. For OAuth, supply `LS_INSTALLATION_SECRET` and set `SF_FEDERATION_USERS` to a JSON list such as `["ANALYST_ONE","Analyst.Two"]`. Redirected stdin selects unattended installation automatically. The guided path reads its installation settings directly from your answers.
+
+For unattended password + MFA, supply both `SNOWFLAKE_PASSWORD` and `SNOWFLAKE_PASSCODE` when `SNOWFLAKE_MFA=1`. For an approved [Snowflake programmatic access token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens), supply it as `SNOWFLAKE_PASSWORD` with `SNOWFLAKE_MFA=0`. Use password-only sign-in only if account policy permits. Unset `SNOWFLAKE_PASSCODE` when using a method without a passcode. Browser SSO runs interactively and Snowflake or your IdP handles its MFA. Snowflake sign-in is separate from an analyst’s LangSmith browser approval.
 
 ### Existing OAuth installation: refresh in place
 
@@ -27,7 +49,7 @@ Fresh installations already have the tag. Only for an older OAuth installation m
 CREATE TAG LANGSMITH_TEST.PUBLIC.LS_PRINCIPAL_ID;
 ```
 
-From this directory with that installation's existing owner role and settings:
+For a refresh, supply the existing owner’s Snowflake settings, database, integration name, regional endpoints and full user list in the environment or an optional non-secret `.env`. Use the values reviewed during installation. To sign in with browser SSO for refresh or the analyst CLI, set `SNOWFLAKE_AUTHENTICATOR=externalbrowser`.
 
 ```bash
 LS_AUTH_MODE=oauth uv run --no-project --with-requirements requirements.txt setup.py refresh

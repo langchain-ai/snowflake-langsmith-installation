@@ -1,4 +1,5 @@
 import ast
+import io
 import json
 import runpy
 import sys
@@ -114,15 +115,206 @@ class StreamTests(unittest.TestCase):
         response.iter_lines.assert_not_called()
 
 
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.connect = self.enterContext(patch("snowflake.connector.connect"))
+        self.cur = self.connect.return_value.cursor.return_value.__enter__.return_value
+        self.cur.fetchone.side_effect = [
+            ("ACCT", "ADMIN", "INSTALLER", "WH"),
+            None,
+            None,
+            None,
+            None,
+        ]
+        self.output = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            self.enterContext(patch.object(stream, "isatty", return_value=True))
+        self.enterContext(patch.dict("os.environ", {"NO_COLOR": "1"}, clear=True))
+
+    def wizard(self, answers, secrets):
+        with (
+            patch.object(sys, "argv", ["setup.py", "install"]),
+            patch(
+                "setup.load_env",
+                side_effect=AssertionError("Wizard read settings file"),
+            ),
+            patch("builtins.input", side_effect=answers),
+            patch("getpass.getpass", side_effect=secrets),
+        ):
+            setup.main()
+
+    def test_guided_oauth_installs_reviewed_targets_and_hides_credentials(self):
+        self.wizard(
+            [
+                "org-account",
+                "admin",
+                "INSTALLER",
+                "",
+                "mfa",
+                "",
+                "",
+                "http://invalid",
+                "https://connector.example",
+                "Analyst,One",
+                "",
+                "invalid db",
+                "reporting",
+                "my_access",
+                "yes",
+            ],
+            ["private-password", "private-mfa", "private-install-secret"],
+        )
+        sql = [args.args[0] for args in self.cur.execute.call_args_list]
+        self.assertIn("CREATE SCHEMA REPORTING.LANGSMITH_PRIVATE", sql)
+        self.assertTrue(
+            any(
+                s.startswith("CREATE EXTERNAL ACCESS INTEGRATION MY_ACCESS")
+                for s in sql
+            )
+        )
+        self.assertTrue(
+            any(
+                "private-install-secret" in s and s.startswith("CREATE SECRET")
+                for s in sql
+            )
+        )
+        self.assertEqual(self.connect.call_args.kwargs["passcode"], "private-mfa")
+        output = self.output.getvalue()
+        self.assertIn("Installation complete", output)
+        self.assertIn("Analyst,One", output)
+        self.assertIn("HTTPS origin", output)
+        self.assertIn("identifier", output)
+        for hidden in (
+            "private-password",
+            "private-mfa",
+            "private-install-secret",
+            "\033[",
+        ):
+            self.assertNotIn(hidden, output)
+
+    def test_declining_shared_key_install_leaves_database_untouched(self):
+        self.wizard(
+            [
+                "org-account",
+                "admin",
+                "INSTALLER",
+                "",
+                "",
+                "shared-key",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ],
+            ["private-demo-key"],
+        )
+        self.assertEqual(
+            self.connect.call_args.kwargs["authenticator"], "externalbrowser"
+        )
+        self.assertTrue(
+            all(
+                c.args[0].startswith(("SELECT ", "SHOW "))
+                for c in self.cur.execute.call_args_list
+            )
+        )
+        self.assertNotIn("private-demo-key", self.output.getvalue())
+        self.assertIn("cancelled", self.output.getvalue())
+
+    def test_ddl_error_reports_object_without_exposing_sql_or_retrying(self):
+        from snowflake.connector import ProgrammingError
+
+        def fail_secret(sql):
+            if sql.startswith("CREATE SECRET"):
+                raise ProgrammingError(sql, errno=1234)
+
+        self.cur.execute.side_effect = fail_secret
+        with self.assertRaises(SystemExit) as stopped:
+            self.wizard(
+                [
+                    "org-account",
+                    "admin",
+                    "INSTALLER",
+                    "",
+                    "pat",
+                    "shared-key",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "y",
+                ],
+                ["private-token", "private-demo-key"],
+            )
+        self.assertIn("LANGSMITH_PRIVATE.CREDENTIAL", str(stopped.exception))
+        self.assertIn("1234", str(stopped.exception))
+        self.assertNotIn(
+            "private-demo-key", self.output.getvalue() + str(stopped.exception)
+        )
+        self.assertNotIn("Installation complete", self.output.getvalue())
+        self.assertTrue(self.cur.execute.call_args.args[0].startswith("CREATE SECRET"))
+
+    def test_unattended_install_uses_legacy_settings_without_prompting(self):
+        settings = {
+            "SNOWFLAKE_ACCOUNT": "a",
+            "SNOWFLAKE_USER": "u",
+            "SNOWFLAKE_ROLE": "r",
+            "SNOWFLAKE_WAREHOUSE": "wh",
+            "SNOWFLAKE_PASSWORD": "private-token",
+            "SF_TEST_DATABASE": "existing",
+            "LS_AUTH_MODE": "shared-key",
+            "LS_API_KEY": "private-demo-key",
+        }
+        for tty, flags in [(False, []), (True, ["--non-interactive"])]:
+            with (
+                self.subTest(tty=tty),
+                patch.object(sys.stdin, "isatty", return_value=tty),
+                patch.object(sys, "argv", ["setup.py", "install", *flags]),
+                patch.dict("os.environ", settings),
+                patch("setup.load_env"),
+                patch(
+                    "builtins.input", side_effect=AssertionError("Unexpected prompt")
+                ),
+                patch(
+                    "getpass.getpass",
+                    side_effect=AssertionError("Unexpected secret prompt"),
+                ),
+            ):
+                self.cur.fetchone.side_effect = [None, None]
+                setup.main()
+                self.cur.execute.assert_any_call(
+                    "CREATE SCHEMA EXISTING.LANGSMITH_PRIVATE"
+                )
+        self.assertNotIn("private-demo-key", self.output.getvalue())
+
+    def test_unattended_missing_passcode_fails_before_connect(self):
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "SNOWFLAKE_ACCOUNT": "a",
+                    "SNOWFLAKE_USER": "u",
+                    "SNOWFLAKE_ROLE": "r",
+                    "SNOWFLAKE_WAREHOUSE": "wh",
+                    "SNOWFLAKE_PASSWORD": "pw",
+                    "SF_TEST_DATABASE": "db",
+                    "SNOWFLAKE_MFA": "1",
+                },
+            ),
+            self.assertRaisesRegex(SystemExit, "SNOWFLAKE_PASSCODE"),
+            snowflake_client.session(allow_interactive_auth=False),
+        ):
+            self.fail("Unexpected connection")
+        self.connect.assert_not_called()
+
+
 class HandlerTests(unittest.TestCase):
     def handlers(self, mode):
-        with (
-            patch.object(setup, "MODE", mode),
-            patch.dict(
-                "os.environ", {"LS_CONNECTOR_HOST": "https://connector.example"}
-            ),
+        with patch.dict(
+            "os.environ",
+            {"LS_AUTH_MODE": mode, "LS_CONNECTOR_HOST": "https://connector.example"},
         ):
-            return setup.setup_statements(redact=True)
+            return setup.setup_statements(setup.installation_from_env("print-sql"))
 
     def load_handler(self, sql, handler):
         statement = next(stmt for stmt in sql if f"HANDLER = '{handler}'" in stmt)
@@ -144,11 +336,12 @@ class HandlerTests(unittest.TestCase):
             return runpy.run_path(str(path))[handler]
 
     def test_oauth_wrappers_and_generated_worksheet(self):
+        config = setup.Installation()
         statements = self.handlers("oauth")
         wrappers = [
             s
             for s in statements
-            if s.startswith("CREATE SECURE FUNCTION " + setup.SCHEMA + ".")
+            if s.startswith("CREATE SECURE FUNCTION " + config.schema + ".")
         ]
         self.assertEqual(len(wrappers), 4)
         for sql in wrappers:
@@ -157,7 +350,7 @@ class HandlerTests(unittest.TestCase):
                 sql,
             )
             self.assertIn(
-                f"FROM {setup.PRIVATE}.DIRECT_USER_TAGS WHERE OBJECT_NAME COLLATE 'utf8' = CURRENT_USER()",
+                f"FROM {config.private}.DIRECT_USER_TAGS WHERE OBJECT_NAME COLLATE 'utf8' = CURRENT_USER()",
                 sql,
             )
             self.assertNotIn("principal_id", sql.splitlines()[0].lower())
@@ -209,7 +402,7 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(
             exchange.kwargs["headers"]["Authorization"], "Bearer installation-only"
         )
-        self.assertEqual(query.args[0], setup.LS_HOST + "/v2/sql/query")
+        self.assertEqual(query.args[0], setup.DEFAULT_HOST + "/v2/sql/query")
         self.assertEqual(
             query.kwargs["headers"],
             {
@@ -351,34 +544,32 @@ class HandlerTests(unittest.TestCase):
         post.assert_not_called()
 
     def test_refresh_preserves_public_grants_and_reuses_installed_objects(self):
-        with (
-            patch.dict(
-                "os.environ",
-                {
-                    "LS_CONNECTOR_HOST": "https://connector.example",
-                    "SF_FEDERATION_USERS": '["ANALYST"]',
-                },
-                clear=True,
-            ),
-            patch.object(setup, "MODE", "oauth"),
+        with patch.dict(
+            "os.environ",
+            {
+                "LS_CONNECTOR_HOST": "https://connector.example",
+                "SF_FEDERATION_USERS": '["ANALYST"]',
+            },
+            clear=True,
         ):
-            statements = setup.setup_statements(refresh=True)
+            config = setup.installation_from_env("refresh")
+            statements = setup.setup_statements(config, refresh=True)
         for stmt in statements:
-            if stmt.startswith(f"CREATE OR REPLACE SECURE FUNCTION {setup.SCHEMA}."):
+            if stmt.startswith(f"CREATE OR REPLACE SECURE FUNCTION {config.schema}."):
                 self.assertIn(" COPY GRANTS", stmt)
             elif stmt.startswith(
                 (
-                    f"CREATE OR REPLACE SECURE FUNCTION {setup.PRIVATE}.",
-                    f"CREATE OR REPLACE SECURE VIEW {setup.PRIVATE}.",
+                    f"CREATE OR REPLACE SECURE FUNCTION {config.private}.",
+                    f"CREATE OR REPLACE SECURE VIEW {config.private}.",
                 )
             ):
                 self.assertNotIn(" COPY GRANTS", stmt)
             else:
                 self.assertTrue(
-                    stmt.startswith(f"DROP FUNCTION IF EXISTS {setup.PRIVATE}.")
+                    stmt.startswith(f"DROP FUNCTION IF EXISTS {config.private}.")
                 )
-        with patch.object(setup, "MODE", "shared-key"), self.assertRaises(SystemExit):
-            setup.setup_statements(refresh=True)
+        with self.assertRaises(SystemExit):
+            setup.setup_statements(setup.Installation(mode="shared-key"), refresh=True)
 
     @patch("link.getpass.getpass", return_value="code")
     @patch("link.session")
@@ -444,22 +635,23 @@ class HandlerTests(unittest.TestCase):
 
     def test_fresh_and_teardown_preserve_existing_objects(self):
         for mode in ("oauth", "shared-key"):
-            with self.subTest(mode=mode), patch.object(setup, "MODE", mode):
+            with self.subTest(mode=mode):
+                config = setup.Installation(mode=mode)
                 sql = self.handlers(mode)
-                self.assertIn(f"USE DATABASE {setup.DB}", sql)
-                self.assertIn(f"CREATE SCHEMA {setup.PRIVATE}", sql)
+                self.assertIn(f"USE DATABASE {config.database}", sql)
+                self.assertIn(f"CREATE SCHEMA {config.private}", sql)
                 self.assertFalse(
                     any(
                         s.startswith(("CREATE DATABASE", "CREATE OR REPLACE", "DROP "))
                         for s in sql
                     )
                 )
-                drops = setup.teardown_statements()
+                drops = setup.teardown_statements(config)
                 self.assertFalse(
                     any(s.startswith(("DROP DATABASE", "DROP SCHEMA")) for s in drops)
                 )
                 self.assertIn(
-                    f"DROP FUNCTION {setup.SCHEMA}.LANGSMITH_QUERY(STRING, ARRAY);",
+                    f"DROP FUNCTION {config.schema}.LANGSMITH_QUERY(STRING, ARRAY);",
                     drops,
                 )
 
@@ -478,12 +670,13 @@ class HandlerTests(unittest.TestCase):
             ),
             self.assertRaisesRegex(SystemExit, "Future grants"),
         ):
-            setup.setup()
+            config = setup.installation_from_env("install")
+            setup.setup(config)
         self.assertEqual(
             [c.args[0].split(" ->> ")[0] for c in cur.execute.call_args_list],
             [
-                f"SHOW FUTURE GRANTS IN DATABASE {setup.DB}",
-                f"SHOW FUTURE GRANTS IN SCHEMA {setup.SCHEMA}",
+                f"SHOW FUTURE GRANTS IN DATABASE {config.database}",
+                f"SHOW FUTURE GRANTS IN SCHEMA {config.schema}",
             ],
         )
 
