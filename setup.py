@@ -4,14 +4,18 @@ import argparse
 import json
 import re
 import sys
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import UUID
 
+import installer_terminal as ui
 from snowflake_client import env, identifier, load_env, run, session, sql_str
 
-if __name__ == "__main__":
-    load_env(Path(__file__).with_name(".env"))
+DEFAULT_HOST = "https://api.smith.langchain.com"
+DEFAULT_DATABASE = "LANGSMITH_TEST"
+DEFAULT_INTEGRATION = "LANGSMITH_ACCESS"
 
 
 def origin(value: str) -> str:
@@ -32,102 +36,140 @@ def origin(value: str) -> str:
     return "https://" + parsed.netloc
 
 
-LS_HOST = origin(env("LS_HOST", "https://api.smith.langchain.com"))
-LS_TENANT_ID = env("LS_TENANT_ID", required=False)
-if LS_TENANT_ID:
-    LS_TENANT_ID = str(UUID(LS_TENANT_ID))
-DB = identifier(env("SF_TEST_DATABASE", "LANGSMITH_TEST"))
-SCHEMA = f"{DB}.PUBLIC"
-PRIVATE = f"{DB}.LANGSMITH_PRIVATE"
-INTEGRATION = identifier(env("SF_INTEGRATION_NAME", "LANGSMITH_ACCESS"))
-MODE = env("LS_AUTH_MODE", "oauth")
-if MODE not in ("oauth", "shared-key"):
-    sys.exit("LS_AUTH_MODE must be oauth or shared-key")
-DAYS = int(env("LS_LOOKBACK_DAYS", "7"))
+def user_name(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not 0 < len(value) <= 255
+        or not value.isprintable()
+    ):
+        raise ValueError(
+            "Enter the exact Snowflake user object name (1–255 printable characters)."
+        )
+    return value
 
 
-def ls_headers() -> dict[str, str]:
-    headers = {"x-api-key": env("LS_API_KEY"), "content-type": "application/json"}
-    if LS_TENANT_ID:
-        headers["X-Tenant-Id"] = LS_TENANT_ID
-    return headers
+def federation_users(value: str) -> tuple[str, ...]:
+    message = 'Enter a JSON list of exact Snowflake user names, e.g. ["ANALYST_ONE","Analyst.Two"].'
+    try:
+        users = json.loads(value)
+    except json.JSONDecodeError:
+        raise ValueError(message) from None
+    if not isinstance(users, list) or not users:
+        raise ValueError(message)
+    return tuple(dict.fromkeys(user_name(user) for user in users))
 
 
-def preflight() -> None:
-    if MODE != "shared-key":
+@dataclass(frozen=True)
+class Installation:
+    database: str = DEFAULT_DATABASE
+    integration: str = DEFAULT_INTEGRATION
+    host: str = DEFAULT_HOST
+    mode: str = "oauth"
+    connector: str = ""
+    users: tuple[str, ...] = ()
+    tenant_id: str = ""
+    credential: str = field(default="", repr=False)
+
+    @property
+    def schema(self) -> str:
+        return f"{self.database}.PUBLIC"
+
+    @property
+    def private(self) -> str:
+        return f"{self.database}.LANGSMITH_PRIVATE"
+
+
+def installation_from_env(command: str) -> Installation:
+    mode = env("LS_AUTH_MODE", "oauth")
+    if mode not in ("oauth", "shared-key"):
+        sys.exit("LS_AUTH_MODE must be oauth or shared-key")
+    if command == "refresh" and mode != "oauth":
+        sys.exit("refresh is only supported for an existing OAuth installation")
+    tenant = env("LS_TENANT_ID", required=False)
+    reference = command == "print-sql"
+    connector, users, credential = "", (), ""
+    if mode == "oauth" and command in ("install", "refresh", "print-sql"):
+        connector = origin(
+            env("LS_CONNECTOR_HOST", "https://connector.example" if reference else None)
+        )
+        users = federation_users(
+            env("SF_FEDERATION_USERS", '["CANARY_USER"]' if reference else None)
+        )
+    name = "LS_INSTALLATION_SECRET" if mode == "oauth" else "LS_API_KEY"
+    if reference:
+        credential = f"REPLACE_{name}"
+    elif command == "install" or (command == "preflight" and mode == "shared-key"):
+        credential = env(name)
+    return Installation(
+        database=identifier(env("SF_TEST_DATABASE", DEFAULT_DATABASE)),
+        integration=identifier(env("SF_INTEGRATION_NAME", DEFAULT_INTEGRATION)),
+        host=origin(env("LS_HOST", DEFAULT_HOST)),
+        mode=mode,
+        tenant_id=str(UUID(tenant)) if tenant else "",
+        connector=connector,
+        users=users,
+        credential=credential,
+    )
+
+
+def preflight(config: Installation) -> None:
+    if config.mode != "shared-key":
         sys.exit(
             "OAuth has no local API key preflight. Use link and then test in an authorized Snowflake session."
         )
     from stream_query import stream_query
 
-    query = f"SELECT count(*) AS n FROM runs WHERE start_time >= now() - INTERVAL '{DAYS} days'"
-    for row in stream_query(LS_HOST, ls_headers(), query, [env("LS_PROJECT_ID")]):
+    headers = {"x-api-key": config.credential, "content-type": "application/json"}
+    if config.tenant_id:
+        headers["X-Tenant-Id"] = config.tenant_id
+    days = int(env("LS_LOOKBACK_DAYS", "7"))
+    query = f"SELECT count(*) AS n FROM runs WHERE start_time >= now() - INTERVAL '{days} days'"
+    for row in stream_query(config.host, headers, query, [env("LS_PROJECT_ID")]):
         print(row[0])
     print("preflight OK")
 
 
-def setup_statements(redact: bool = False, refresh: bool = False) -> list[str]:
-    oauth = MODE == "oauth"
+def setup_statements(config: Installation, refresh: bool = False) -> list[str]:
+    oauth = config.mode == "oauth"
     if refresh and not oauth:
         sys.exit("refresh is only supported for an existing OAuth installation")
-    broker = (
-        origin(
-            env("LS_CONNECTOR_HOST", "https://connector.example" if redact else None)
-        )
-        if oauth
-        else None
-    )
-    secret = f"{PRIVATE}.CREDENTIAL"
+    secret = f"{config.private}.CREDENTIAL"
     statements = []
     if not refresh:
-        name = "LS_INSTALLATION_SECRET" if oauth else "LS_API_KEY"
-        credential = f"REPLACE_{name}" if redact else env(name)
-        hosts = sorted({urlparse(h).netloc for h in (LS_HOST, broker) if h})
+        hosts = sorted(
+            {urlparse(h).netloc for h in (config.host, config.connector) if h}
+        )
         statements = [
-            f"USE DATABASE {DB}",
-            f"CREATE SCHEMA {PRIVATE}",
-            f"CREATE NETWORK RULE {PRIVATE}.EGRESS MODE = EGRESS TYPE = HOST_PORT VALUE_LIST = ({', '.join(map(sql_str, hosts))})",
-            f"CREATE SECRET {secret} TYPE = GENERIC_STRING SECRET_STRING = {sql_str(credential)}",
-            f"""CREATE EXTERNAL ACCESS INTEGRATION {INTEGRATION}
-  ALLOWED_NETWORK_RULES = ({PRIVATE}.EGRESS)
+            f"USE DATABASE {config.database}",
+            f"CREATE SCHEMA {config.private}",
+            f"CREATE NETWORK RULE {config.private}.EGRESS MODE = EGRESS TYPE = HOST_PORT VALUE_LIST = ({', '.join(map(sql_str, hosts))})",
+            f"CREATE SECRET {secret} TYPE = GENERIC_STRING SECRET_STRING = {sql_str(config.credential)}",
+            f"""CREATE EXTERNAL ACCESS INTEGRATION {config.integration}
+  ALLOWED_NETWORK_RULES = ({config.private}.EGRESS)
   ALLOWED_AUTHENTICATION_SECRETS = ({secret})
   ENABLED = TRUE""",
         ]
         if oauth:
-            statements.append(f"CREATE TAG {SCHEMA}.LS_PRINCIPAL_ID")
+            statements.append(f"CREATE TAG {config.schema}.LS_PRINCIPAL_ID")
     create = (
         "CREATE OR REPLACE SECURE FUNCTION" if refresh else "CREATE SECURE FUNCTION"
     )
     public_grants = " COPY GRANTS" if refresh else ""
     runtime = """LANGUAGE PYTHON VOLATILE RUNTIME_VERSION = '3.11'
   PACKAGES = ('requests')"""
-    access = f"""EXTERNAL_ACCESS_INTEGRATIONS = ({INTEGRATION})
+    access = f"""EXTERNAL_ACCESS_INTEGRATIONS = ({config.integration})
   SECRETS = ('credential' = {secret})"""
     stream = Path(__file__).with_name("stream_query.py").read_text()
     if oauth:
         args = "sf_account STRING, sf_user STRING, sf_session STRING, nonce STRING, principal_id STRING"
-        users = json.loads(
-            env("SF_FEDERATION_USERS", '["CANARY_USER"]' if redact else None)
-        )
-        if (
-            not isinstance(users, list)
-            or not users
-            or not all(
-                isinstance(user, str) and 0 < len(user) <= 255 and user.isprintable()
-                for user in users
-            )
-        ):
-            raise ValueError(
-                "SF_FEDERATION_USERS must be a nonempty JSON list of exact user names"
-            )
         scans = []
-        for user in dict.fromkeys(users):
+        for user in config.users:
             quoted = sql_str('"' + user.replace('"', '""') + '"')
             scans.append(f"""SELECT OBJECT_NAME, TAG_VALUE
-  FROM TABLE({DB}.INFORMATION_SCHEMA.TAG_REFERENCES({quoted}, 'USER'))
-  WHERE TAG_DATABASE = '{DB}' AND TAG_SCHEMA = 'PUBLIC' AND TAG_NAME = 'LS_PRINCIPAL_ID'
+  FROM TABLE({config.database}.INFORMATION_SCHEMA.TAG_REFERENCES({quoted}, 'USER'))
+  WHERE TAG_DATABASE = '{config.database}' AND TAG_SCHEMA = 'PUBLIC' AND TAG_NAME = 'LS_PRINCIPAL_ID'
     AND DOMAIN = 'USER' AND OBJECT_NAME COLLATE 'utf8' = {sql_str(user)} AND APPLY_METHOD = 'MANUAL'""")
-        view = f"{PRIVATE}.DIRECT_USER_TAGS"
+        view = f"{config.private}.DIRECT_USER_TAGS"
         create_view = (
             "CREATE OR REPLACE SECURE VIEW" if refresh else "CREATE SECURE VIEW"
         )
@@ -140,9 +182,9 @@ def setup_statements(redact: bool = False, refresh: bool = False) -> list[str]:
             Path(__file__)
             .with_name("broker.py")
             .read_text()
-            .replace("__BROKER_ORIGIN__", broker)
+            .replace("__BROKER_ORIGIN__", config.connector)
         )
-        statements.append(f"""{create} {PRIVATE}.SESSION_ACTION(action STRING, {args}, code STRING)
+        statements.append(f"""{create} {config.private}.SESSION_ACTION(action STRING, {args}, code STRING)
   RETURNS STRING {runtime}
   HANDLER = 'session_action'
   {access}
@@ -151,14 +193,14 @@ AS $$
         for action in ("connect", "confirm", "disconnect"):
             arg = "code STRING" if action == "confirm" else ""
             value = "code" if action == "confirm" else "NULL::STRING"
-            statements.append(f"""{create} {SCHEMA}.LANGSMITH_{action.upper()}({arg}){public_grants}
+            statements.append(f"""{create} {config.schema}.LANGSMITH_{action.upper()}({arg}){public_grants}
   RETURNS STRING VOLATILE
-AS $$ SELECT {PRIVATE}.SESSION_ACTION('{action}', {identity}, {value}) FROM {principal} $$""")
+AS $$ SELECT {config.private}.SESSION_ACTION('{action}', {identity}, {value}) FROM {principal} $$""")
         handler = f"""class LangSmith:
     def process(self, sql, project_ids, account, user, session, nonce, principal_id):
         credential = broker("credential", account, user, session, nonce, principal_id)
         headers = {{"Authorization": "Bearer " + credential["access_token"], "X-Tenant-Id": credential["workspace_id"]}}
-        yield from stream_query({LS_HOST!r}, headers, sql, project_ids)
+        yield from stream_query({config.host!r}, headers, sql, project_ids)
 """
     else:
         query_from = ""
@@ -166,13 +208,13 @@ AS $$ SELECT {PRIVATE}.SESSION_ACTION('{action}', {identity}, {value}) FROM {pri
         handler = f"""class LangSmith:
     def process(self, sql, project_ids, nonce):
         headers = {{"x-api-key": _snowflake.get_generic_secret_string("credential"), "X-Request-Id": nonce}}
-        if {bool(LS_TENANT_ID)}:
-            headers["X-Tenant-Id"] = {LS_TENANT_ID!r}
-        yield from stream_query({LS_HOST!r}, headers, sql, project_ids)
+        if {bool(config.tenant_id)}:
+            headers["X-Tenant-Id"] = {config.tenant_id!r}
+        yield from stream_query({config.host!r}, headers, sql, project_ids)
 """
     statements.extend(
         [
-            f"""{create} {PRIVATE}.QUERY_ROWS(sql STRING, project_ids ARRAY, {args if oauth else "nonce STRING"})
+            f"""{create} {config.private}.QUERY_ROWS(sql STRING, project_ids ARRAY, {args if oauth else "nonce STRING"})
   RETURNS TABLE (data VARIANT) {runtime}
   HANDLER = 'LangSmith'
   {access}
@@ -180,96 +222,262 @@ AS $$
 {auth}
 {stream}
 {handler}$$""",
-            f"""{create} {SCHEMA}.LANGSMITH_QUERY(sql STRING, project_ids ARRAY){public_grants}
+            f"""{create} {config.schema}.LANGSMITH_QUERY(sql STRING, project_ids ARRAY){public_grants}
   RETURNS TABLE (data VARIANT) VOLATILE
-AS $$ SELECT data FROM {query_from}TABLE({PRIVATE}.QUERY_ROWS(sql, project_ids, {identity if oauth else "UUID_STRING()"})) $$""",
+AS $$ SELECT data FROM {query_from}TABLE({config.private}.QUERY_ROWS(sql, project_ids, {identity if oauth else "UUID_STRING()"})) $$""",
         ]
     )
     if refresh:
         statements.extend(
             [
-                f"DROP FUNCTION IF EXISTS {PRIVATE}.SESSION_ACTION(STRING, STRING, STRING, STRING, STRING, STRING)",
-                f"DROP FUNCTION IF EXISTS {PRIVATE}.QUERY_ROWS(STRING, ARRAY, STRING, STRING, STRING, STRING)",
+                f"DROP FUNCTION IF EXISTS {config.private}.SESSION_ACTION(STRING, STRING, STRING, STRING, STRING, STRING)",
+                f"DROP FUNCTION IF EXISTS {config.private}.QUERY_ROWS(STRING, ARRAY, STRING, STRING, STRING, STRING)",
             ]
         )
     return statements
 
 
-def setup(refresh: bool = False) -> None:
-    statements = setup_statements(refresh=refresh)
-    with session() as cur:
-        scopes = [f"DATABASE {DB}", f"SCHEMA {SCHEMA}"]
-        if refresh:
-            scopes.append(f"SCHEMA {PRIVATE}")
-        for scope in scopes:
-            cur.execute(
-                f"SHOW FUTURE GRANTS IN {scope} ->> SELECT 1 FROM $1 WHERE \"grant_on\" IS DISTINCT FROM 'TABLE' LIMIT 1"
+def check_target(cur, config: Installation, refresh: bool = False) -> None:
+    scopes = [f"DATABASE {config.database}", f"SCHEMA {config.schema}"]
+    if refresh:
+        scopes.append(f"SCHEMA {config.private}")
+    for scope in scopes:
+        cur.execute(
+            f"SHOW FUTURE GRANTS IN {scope} ->> SELECT 1 FROM $1 WHERE \"grant_on\" IS DISTINCT FROM 'TABLE' LIMIT 1"
+        )
+        if cur.fetchone() is not None:
+            sys.exit(
+                f"Future grants in {scope}; stop and choose an isolated target before installing or refreshing."
             )
-            if cur.fetchone() is not None:
-                sys.exit(
-                    f"Future grants in {scope}; stop and choose an isolated target before installing or refreshing."
-                )
-        if refresh:
-            for signature in (
-                "LANGSMITH_CONNECT()",
-                "LANGSMITH_CONFIRM(STRING)",
-                "LANGSMITH_DISCONNECT()",
-                "LANGSMITH_QUERY(STRING, ARRAY)",
-            ):
-                cur.execute(f"DESCRIBE FUNCTION {SCHEMA}.{signature}")
-        for statement in statements:
+    if refresh:
+        for signature in (
+            "LANGSMITH_CONNECT()",
+            "LANGSMITH_CONFIRM(STRING)",
+            "LANGSMITH_DISCONNECT()",
+            "LANGSMITH_QUERY(STRING, ARRAY)",
+        ):
+            cur.execute(f"DESCRIBE FUNCTION {config.schema}.{signature}")
+
+
+def apply_installation(cur, config: Installation, refresh=False, progress=None) -> None:
+    from snowflake.connector import Error
+
+    statements = setup_statements(config, refresh=refresh)
+    try:
+        check_target(cur, config, refresh)
+    except Error as exc:
+        sys.exit(
+            f"Could not inspect {config.database}{ui.snowflake_error(exc)}. Check the database, installed objects and role privileges."
+        )
+    if progress:
+        progress("Database and PUBLIC schema passed the future-grant check.")
+    for statement in statements:
+        # Match only the operation and object name, including for CREATE SECRET.
+        match = re.match(
+            r"(?:USE|CREATE(?: OR REPLACE)?|DROP) "
+            r"(DATABASE|SCHEMA|NETWORK RULE|SECRET|EXTERNAL ACCESS INTEGRATION|TAG|SECURE VIEW|(?:SECURE )?FUNCTION) "
+            r"(?:IF EXISTS )?([A-Z_][A-Z0-9_.]*)",
+            statement,
+        )
+        label = (
+            f"{match[1].capitalize():<28} {match[2]}"
+            if match
+            else "Installation statement"
+        )
+        try:
             run(cur, statement)
+        except Error as exc:
+            sys.exit(
+                f"Stopped at {label}{ui.snowflake_error(exc)}. Inspect existing objects and grants before retrying."
+            )
+        except KeyboardInterrupt:
+            sys.exit(
+                "Installation interrupted. Inspect the target for committed objects before retrying."
+            )
+        if progress:
+            progress(label)
+
+
+def setup(config: Installation, refresh: bool = False) -> None:
+    with session(allow_interactive_auth=refresh) as cur:
+        apply_installation(cur, config, refresh)
     print("refresh OK" if refresh else "setup OK")
 
 
-def teardown_statements() -> list[str]:
-    objects = [f"FUNCTION {SCHEMA}.LANGSMITH_QUERY(STRING, ARRAY)"]
-    if MODE == "oauth":
+def teardown_statements(config: Installation) -> list[str]:
+    objects = [f"FUNCTION {config.schema}.LANGSMITH_QUERY(STRING, ARRAY)"]
+    if config.mode == "oauth":
         objects.extend(
             [
-                f"FUNCTION {SCHEMA}.LANGSMITH_CONNECT()",
-                f"FUNCTION {SCHEMA}.LANGSMITH_CONFIRM(STRING)",
-                f"FUNCTION {SCHEMA}.LANGSMITH_DISCONNECT()",
-                f"FUNCTION {PRIVATE}.SESSION_ACTION(STRING, STRING, STRING, STRING, STRING, STRING, STRING)",
-                f"FUNCTION {PRIVATE}.QUERY_ROWS(STRING, ARRAY, STRING, STRING, STRING, STRING, STRING)",
-                f"VIEW {PRIVATE}.DIRECT_USER_TAGS",
-                f"TAG {SCHEMA}.LS_PRINCIPAL_ID",
+                f"FUNCTION {config.schema}.LANGSMITH_CONNECT()",
+                f"FUNCTION {config.schema}.LANGSMITH_CONFIRM(STRING)",
+                f"FUNCTION {config.schema}.LANGSMITH_DISCONNECT()",
+                f"FUNCTION {config.private}.SESSION_ACTION(STRING, STRING, STRING, STRING, STRING, STRING, STRING)",
+                f"FUNCTION {config.private}.QUERY_ROWS(STRING, ARRAY, STRING, STRING, STRING, STRING, STRING)",
+                f"VIEW {config.private}.DIRECT_USER_TAGS",
+                f"TAG {config.schema}.LS_PRINCIPAL_ID",
             ]
         )
     else:
-        objects.append(f"FUNCTION {PRIVATE}.QUERY_ROWS(STRING, ARRAY, STRING)")
+        objects.append(f"FUNCTION {config.private}.QUERY_ROWS(STRING, ARRAY, STRING)")
     objects.extend(
         [
-            f"INTEGRATION {INTEGRATION}",
-            f"SECRET {PRIVATE}.CREDENTIAL",
-            f"NETWORK RULE {PRIVATE}.EGRESS",
+            f"INTEGRATION {config.integration}",
+            f"SECRET {config.private}.CREDENTIAL",
+            f"NETWORK RULE {config.private}.EGRESS",
         ]
     )
     return [f"DROP {obj};" for obj in objects]
 
 
+def guided_config() -> Installation:
+    print("  Use the regional endpoints verified by your LangSmith operator.")
+    print(
+        "  oauth uses each analyst’s permissions. shared-key gives callers the demo key’s access."
+    )
+    mode = ui.ask("LangSmith access", "oauth", choices=("oauth", "shared-key"))
+    host = ui.ask("API origin", DEFAULT_HOST, validate=origin)
+    if mode == "oauth":
+        connector = ui.ask("Connector origin", validate=origin)
+        print(
+            "  Enter one exact Snowflake user object name per line. Finish with an empty line."
+        )
+        users = [ui.ask("Federation user", validate=user_name, verbatim=True)]
+        while user := ui.ask("Additional user", "", validate=user_name, verbatim=True):
+            if user not in users:
+                users.append(user)
+        return Installation(
+            mode=mode,
+            host=host,
+            connector=connector,
+            users=tuple(users),
+            credential=ui.ask("Installation secret", secret=True),
+        )
+    print("  For an organization-scoped key, enter its workspace UUID.")
+    tenant_id = ui.ask("Workspace UUID", "", validate=lambda value: str(UUID(value)))
+    return Installation(
+        mode=mode,
+        host=host,
+        tenant_id=tenant_id,
+        credential=ui.ask("LangSmith API key", secret=True),
+    )
+
+
+def guided_install() -> None:
+    print(ui.style("LangSmith for Snowflake", "1"))
+    print("─" * 48)
+    print("Guided installation  ·  Press Enter to accept a default.")
+    with ExitStack() as stack:
+        ui.section(1, "Snowflake connection")
+        cur, (account, user, role, warehouse) = ui.verified_session(stack)
+        ui.section(2, "LangSmith configuration")
+        config = guided_config()
+        ui.done("Configuration fields validated.")
+        ui.section(3, "Review installation")
+        print(
+            "  Choose an existing database with a PUBLIC schema and unused installation names."
+        )
+        config = replace(
+            config,
+            database=ui.ask("Existing database", DEFAULT_DATABASE, validate=identifier),
+            integration=ui.ask(
+                "New integration", DEFAULT_INTEGRATION, validate=identifier
+            ),
+        )
+        print()
+        rows = [
+            ("Snowflake account", account),
+            ("User / role", f"{user} / {role}"),
+            ("Warehouse", warehouse),
+            ("Database", config.database),
+            ("New private schema", config.private),
+            ("New integration", config.integration),
+            ("LangSmith access", config.mode),
+            ("API origin", config.host),
+        ]
+        if config.mode == "oauth":
+            rows.extend(
+                [
+                    ("Connector origin", config.connector),
+                    ("Federation users", ", ".join(config.users)),
+                ]
+            )
+        elif config.tenant_id:
+            rows.append(("Workspace UUID", config.tenant_id))
+        for label, value in rows:
+            print(f"  {label:<22}  {value}")
+        print("\n  Snowflake commits each object as it is created.")
+        if not ui.confirm("Install these objects?", "n"):
+            print("Installation cancelled before creating objects.")
+            return
+
+        ui.section(4, "Installing")
+        apply_installation(cur, config, progress=ui.done)
+    print("\n" + ui.style("Installation complete", "1;32"))
+    print(f"  Account           {account}")
+    print(f"  Query function    {config.schema}.LANGSMITH_QUERY")
+    print(f"  Integration       {config.integration}")
+    print(
+        "  Next              Inspect effective grants before enabling analyst access."
+    )
+    if config.mode == "oauth":
+        print(
+            "                    Provision each user’s identity tag, then run link.py link as the analyst."
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "command",
-        choices=("install", "refresh", "preflight", "print-sql", "print-teardown"),
+    commands = parser.add_subparsers(dest="command", required=True)
+    install = commands.add_parser("install", help="Install into an existing database")
+    modes = install.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--interactive", action="store_true", help="Run the guided terminal installer"
     )
-    command = parser.parse_args().command
+    modes.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Install from environment or .env settings without prompts",
+    )
+    for name, help_text in (
+        ("refresh", "Update an existing OAuth installation"),
+        ("preflight", "Check LangSmith access for a shared-key demo"),
+        ("print-sql", "Print redacted installation SQL for review"),
+        ("print-teardown", "Print cleanup SQL for review"),
+    ):
+        commands.add_parser(name, help=help_text)
+    args = parser.parse_args()
+    command = args.command
+    if command == "install" and (
+        args.interactive or (sys.stdin.isatty() and not args.non_interactive)
+    ):
+        if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+            parser.error(
+                "Guided installation requires a private terminal. Use --non-interactive for automation."
+            )
+        try:
+            guided_install()
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nInstallation cancelled.")
+        return
+
+    load_env(Path(__file__).with_name(".env"))
+    config = installation_from_env(command)
     if command == "print-teardown":
         print(
             "-- Review only. Verify ownership, tag assignments and dependencies before dropping individual objects.\n"
             "-- Do not run against a partial installation or another installation's names."
         )
-        print("\n".join(teardown_statements()))
+        print("\n".join(teardown_statements(config)))
     elif command == "print-sql":
         print(
             "-- Redacted reference only. Use setup.py install for the future-grant preflight and private credential injection."
         )
-        print(";\n\n".join(setup_statements(redact=True)) + ";")
+        print(";\n\n".join(setup_statements(config)) + ";")
     elif command == "preflight":
-        preflight()
+        preflight(config)
     else:
-        setup(refresh=command == "refresh")
+        setup(config, refresh=command == "refresh")
 
 
 if __name__ == "__main__":

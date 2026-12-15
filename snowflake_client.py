@@ -37,7 +37,7 @@ def sql_str(value: str) -> str:
 
 
 @contextmanager
-def session(*, analyst=False):
+def session(*, analyst=False, allow_interactive_auth=True):
     role = env("SNOWFLAKE_ROLE").strip()
     if not role:
         sys.exit("Set SNOWFLAKE_ROLE explicitly")
@@ -51,11 +51,7 @@ def session(*, analyst=False):
     }:
         sys.exit("Use a non-admin analyst role for this client")
     env("SF_TEST_DATABASE")
-    import snowflake.connector
-
     kwargs = {
-        "paramstyle": "qmark",
-        "validate_default_parameters": True,
         "account": env("SNOWFLAKE_ACCOUNT"),
         "user": env("SNOWFLAKE_USER"),
         "role": role,
@@ -64,6 +60,10 @@ def session(*, analyst=False):
     authenticator = env("SNOWFLAKE_AUTHENTICATOR", required=False)
     if authenticator:
         kwargs["authenticator"] = authenticator
+    if authenticator.lower() == "externalbrowser" and not allow_interactive_auth:
+        sys.exit(
+            "Browser sign-in needs an interactive terminal. Use the wizard or supply unattended Snowflake credentials."
+        )
     if authenticator != "externalbrowser":
         kwargs["password"] = env("SNOWFLAKE_PASSWORD")
         passcode = env("SNOWFLAKE_PASSCODE", required=False)
@@ -72,14 +72,33 @@ def session(*, analyst=False):
             "true",
             "yes",
         ):
+            if not allow_interactive_auth:
+                sys.exit(
+                    "Supply SNOWFLAKE_PASSCODE for unattended MFA or run the guided installer."
+                )
             passcode = getpass.getpass(
                 "Snowflake MFA code (from your authenticator app): "
             ).strip()
         if passcode:
             kwargs["passcode"] = passcode
-    with closing(snowflake.connector.connect(**kwargs)) as conn, conn.cursor() as cur:
+    with connection(kwargs) as cur:
         if analyst:
             cur.execute("USE SECONDARY ROLES NONE")
+        yield cur
+
+
+@contextmanager
+def connection(options):
+    import snowflake.connector
+
+    with (
+        closing(
+            snowflake.connector.connect(
+                paramstyle="qmark", validate_default_parameters=True, **options
+            )
+        ) as conn,
+        conn.cursor() as cur,
+    ):
         yield cur
 
 
