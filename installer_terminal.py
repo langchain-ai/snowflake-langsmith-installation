@@ -84,7 +84,7 @@ def snowflake_error(exc):
     return f" ({', '.join(details)})" if details else ""
 
 
-def verified_session(stack, *, analyst=False):
+def verified_session(stack, *, analyst=False, required_role=None):
     from snowflake.connector import Error
 
     previous = (
@@ -100,6 +100,8 @@ def verified_session(stack, *, analyst=False):
             print(
                 "  Sign in as yourself with the analyst role your administrator granted."
             )
+        elif required_role:
+            print(f"  Sign in to Snowflake as {required_role} to grant analyst access.")
         else:
             print(
                 "  Use the account identifier from Snowflake and your installation role."
@@ -111,7 +113,8 @@ def verified_session(stack, *, analyst=False):
                 validate=account_identifier,
             ),
             "user": ask("Username", previous.get("user")),
-            "role": ask(
+            "role": required_role
+            or ask(
                 "Analyst role" if analyst else "Installer role",
                 previous.get("role"),
                 validate=analyst_role if analyst else None,
@@ -143,6 +146,8 @@ def verified_session(stack, *, analyst=False):
                 "SELECT CURRENT_ACCOUNT(), CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE()"
             )
             account, user, role, warehouse = cur.fetchone()
+            if required_role and role != required_role:
+                sys.exit(f"This command requires the active role {required_role}.")
             if analyst:
                 try:
                     analyst_role(role)

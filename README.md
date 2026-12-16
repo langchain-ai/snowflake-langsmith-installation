@@ -22,8 +22,8 @@ The wizard reads your answers from the terminal. Press Enter to accept a display
 | --- | --- |
 | 1. Snowflake connection | Enter the account identifier, username and installer role. Press Enter at Warehouse to use your Snowflake user’s default, or enter a warehouse your role can use. The wizard shows the active warehouse after sign-in and asks for one if the session has none. |
 | 2. LangSmith configuration | `oauth` is the default. The API and connector origins both default to `https://api.smith.langchain.com`. Confirm the approved origins for your region. The first federation user defaults to the authenticated Snowflake user object name. Accept it, replace it, or add other users. Choose `shared-key` only for a configured LangSmith service key. Everyone who can call the query function gets that key’s access. |
-| 3. Review installation | Select the existing database and new integration, then review the account, role, warehouse, target objects and LangSmith settings. Type `y` to authorize installation. Enter cancels. |
-| 4. Installing | Follow each successful Snowflake statement. The summary identifies the public query function. Inspect effective grants before provisioning users or linking an analyst. |
+| 3. Review installation | Select the existing database, new integration and existing analyst account role. Review the target role, public function signatures and OAuth users before confirming installation and grants. |
+| 4. Installing | The wizard creates the objects, provisions direct identity tags for the listed OAuth users, and grants the selected role usage on the database, public schema and public functions. The summary gives analysts their database, role and link command. |
 
 Snowflake commits each DDL statement individually. If a step fails, inspect which objects were created before retrying or cleaning up. The installer checks future grants on the database and `PUBLIC` schema and permits only future table grants. Choose another isolated database if the check fails. Keep grants needed by other workloads in place. For an existing OAuth installation, use **refresh** below. When migrating from shared-key, revoke access to the old function and retire its key separately.
 
@@ -40,6 +40,17 @@ uv run --python 3.14 --no-project --with-requirements requirements.txt setup.py 
 Use [env.example](env.example) for the setting names. Supply values as environment variables or copy non-secret settings to an optional `.env`. Exported values take precedence. Inject Snowflake and LangSmith credentials from your secret manager. For OAuth, supply `LS_INSTALLATION_SECRET` and set `SF_FEDERATION_USERS` to a JSON list such as `["ANALYST_ONE","Analyst.Two"]`. Redirected stdin selects unattended installation automatically. The guided path reads its installation settings directly from your answers.
 
 For unattended password + MFA, supply both `SNOWFLAKE_PASSWORD` and `SNOWFLAKE_PASSCODE` when `SNOWFLAKE_MFA=1`. For an approved [Snowflake programmatic access token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens), supply it as `SNOWFLAKE_PASSWORD` with `SNOWFLAKE_MFA=0`. Use password-only sign-in only if account policy permits. Unset `SNOWFLAKE_PASSCODE` when using a method without a passcode. Browser SSO runs interactively and Snowflake or your IdP handles its MFA. Snowflake sign-in is separate from an analyst’s LangSmith browser approval.
+
+### Grant access to an existing installation
+
+Run `setup.py grant` in a private terminal to add an analyst role, finish an unattended installation, or resume interrupted provisioning. The command signs in as `ACCOUNTADMIN`, detects the installed access mode and shows the grants for confirmation. It only requires Snowflake sign-in. The role must already exist, and its analysts need warehouse access.
+
+```bash
+uv run --python 3.14 --no-project --with-requirements requirements.txt setup.py grant \
+  --database REAL_ESTATE_DB --role FEDERATION_CANARY
+```
+
+Omit either flag to enter it at the prompt. For an OAuth user already in the installation’s federation user list, append `--user SURAJVATHSA` to provision or verify their direct identity tag. Repeat `--user` for additional listed users. A role-only grant makes no user changes. Both commands preserve existing tag assignments. After a successful OAuth grant, a provisioned analyst can run `link.py link` with the installed database and granted role.
 
 ### Existing OAuth installation: refresh in place
 
@@ -68,7 +79,7 @@ SELECT UUID_STRING();
 ALTER USER "Exact.User@Example.com" SET TAG LANGSMITH_TEST.PUBLIC.LS_PRINCIPAL_ID = '<fresh UUID returned above>';
 ```
 
-The wizard prints a ready-to-run `ALTER USER` statement with a fresh UUID for each listed user. Execute it only for a user who needs a new assignment. After granting the analyst role the public entry points below, ask the analyst to run `link.py link` in their own terminal and select the installed database.
+The guided installer assigns missing tags and verifies each user through the installed identity view before granting access. For an existing installation, `setup.py grant --user <exact-user-name>` performs the same check. An existing invalid or inherited tag requires administrator review.
 
 Use the actual object name (not login alias), exact case and SQL double-quote escaping. On every OAuth setup or refresh, specify the full `SF_FEDERATION_USERS` list. Adding or removing users requires an admin refresh. The owner-only secure view looks up [TAG_REFERENCES](https://docs.snowflake.com/en/sql-reference/functions/tag_references) with a literal quoted object name for each listed user; the wrappers select only the row for the actual `CURRENT_USER()`. The view matches the exact object name, installed tag and `MANUAL` assignment. Missing, inherited, legacy (`NONE`/NULL), invalid or inaccessible tags cannot be used. If the lookup is not supported under the canary role, stop: do not grant wider metadata or private-helper access to make it work.
 
@@ -76,7 +87,7 @@ Use the actual object name (not login alias), exact case and SQL double-quote es
 
 Review effective grants, inherited and secondary roles, `PUBLIC`, and future grants in the target database and both schemas. Inspect who can alter wrappers/helpers, read or use the secret, use the integration or create functions: these privileges must remain with trusted administrators, never analysts. Restrict query/result and bind-value history to authorized operators; disable access to bind values (`ALLOW_BIND_VALUES_ACCESS`) and turn off client debug logs, terminal recording and diagnostic/request-body capture that can collect links or bindings. Verify those controls with the actual client and account. If they cannot be verified, **do not enable linking**.
 
-Grant only these entry points to a restricted **canary role** for the live two-user check below, in addition to warehouse access. Expand access only after the check passes:
+Use a restricted **canary role** for the live two-user check below. Review effective access before confirming the wizard or grant command. For OAuth, they apply the following grants. Shared-key installations grant database, public schema and query function usage. Expand access after the check passes.
 
 ```sql
 GRANT USAGE ON DATABASE LANGSMITH_TEST TO ROLE federation_canary;

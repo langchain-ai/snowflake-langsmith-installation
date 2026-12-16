@@ -150,7 +150,12 @@ class InstallerTests(unittest.TestCase):
             None,
             None,
             None,
+            (None,),
+            ("ORG", "ACCT", 111),
+            (222,),
+            (PRINCIPAL,),
         ]
+        self.cur.fetchall.return_value = [(PRINCIPAL,)]
         self.wizard(
             [
                 "org-account",
@@ -169,6 +174,8 @@ class InstallerTests(unittest.TestCase):
                 "reporting",
                 "existing_access",
                 "my_access",
+                "PUBLIC",
+                "federation_canary",
                 "yes",
             ],
             ["private-password", "private-mfa", "private-install-secret"],
@@ -194,13 +201,27 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("USER_DEFAULT_WH", output)
         self.assertIn("service key’s access", output)
         self.assertIn("link.py link", output)
+        tagged = [s for s in sql if s.startswith("ALTER USER")]
+        self.assertEqual(len(tagged), 1)
         self.assertRegex(
-            output,
-            r"""ALTER USER "Admin\.""User" SET TAG REPORTING\.PUBLIC\.LS_PRINCIPAL_ID = '[a-f0-9-]{36}';""",
+            tagged[0],
+            r"""^ALTER USER "Admin\.""User" SET TAG REPORTING\.PUBLIC\.LS_PRINCIPAL_ID = '[a-f0-9-]{36}'$""",
         )
-        self.assertIn(
-            'ALTER USER "Analyst,One" SET TAG REPORTING.PUBLIC.LS_PRINCIPAL_ID', output
+        self.assertEqual(
+            [s for s in sql if s.startswith("GRANT ")],
+            [
+                f"GRANT USAGE ON {obj} TO ROLE FEDERATION_CANARY"
+                for obj in (
+                    "DATABASE REPORTING",
+                    "SCHEMA REPORTING.PUBLIC",
+                    "FUNCTION REPORTING.PUBLIC.LANGSMITH_CONNECT()",
+                    "FUNCTION REPORTING.PUBLIC.LANGSMITH_CONFIRM(STRING)",
+                    "FUNCTION REPORTING.PUBLIC.LANGSMITH_DISCONNECT()",
+                    "FUNCTION REPORTING.PUBLIC.LANGSMITH_QUERY(STRING, ARRAY)",
+                )
+            ],
         )
+        self.assertIn("PUBLIC includes every user", output)
         self.assertTrue(
             any('BROKER = "https://api.smith.langchain.com"' in s for s in sql)
         )
@@ -229,6 +250,7 @@ class InstallerTests(unittest.TestCase):
                 "",
                 "",
                 "",
+                "readers",
                 "",
             ],
             ["private-demo-key"],
@@ -244,6 +266,185 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertNotIn("private-demo-key", self.output.getvalue())
         self.assertIn("cancelled", self.output.getvalue())
+
+    def grant(self, *args, answer="yes", active_role="ACCOUNTADMIN"):
+        self.cur.fetchone.side_effect = [("ACCT", "ADMIN", active_role, "WH")]
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "setup.py",
+                    "grant",
+                    "--database",
+                    "reporting",
+                    "--role",
+                    '"Reader.Team"',
+                    *args,
+                ],
+            ),
+            patch(
+                "builtins.input",
+                side_effect=["org-account", "admin", "WH", "mfa", answer],
+            ),
+            patch("getpass.getpass", side_effect=["private-password", "private-code"]),
+            patch(
+                "setup.installation_from_env",
+                side_effect=AssertionError("Read installation settings"),
+            ),
+        ):
+            setup.main()
+
+    def test_grant_existing_installation_as_accountadmin(self):
+        for arity, function_count in [(7, 4), (3, 1)]:
+            with self.subTest(arity=arity):
+                self.cur.execute.reset_mock()
+                self.cur.fetchall.return_value = [(arity,)]
+                self.grant()
+                self.assertEqual(self.connect.call_args.kwargs["role"], "ACCOUNTADMIN")
+                sql = [c.args[0] for c in self.cur.execute.call_args_list]
+                self.assertTrue(
+                    all(
+                        s.startswith(
+                            ("SELECT ", "SHOW ", "DESCRIBE ", "GRANT USAGE ON ")
+                        )
+                        for s in sql
+                    )
+                )
+                grants = [s for s in sql if s.startswith("GRANT")]
+                self.assertEqual(len(grants), 2 + function_count)
+                self.assertTrue(
+                    all(s.endswith(' TO ROLE "Reader.Team"') for s in grants)
+                )
+                self.assertIn(
+                    'GRANT USAGE ON FUNCTION REPORTING.PUBLIC.LANGSMITH_QUERY(STRING, ARRAY) TO ROLE "Reader.Team"',
+                    grants,
+                )
+                self.assertTrue(all("LANGSMITH_PRIVATE" not in s for s in grants))
+                if arity == 3:
+                    self.assertIn("service key’s access", self.output.getvalue())
+
+    def test_grant_validates_sql_role_identifiers(self):
+        for value in (
+            "ACCOUNTADMIN",
+            '"Public"',
+            "reader; DROP ROLE reader",
+            '"not closed',
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                setup.grant_role(value)
+        self.assertEqual(setup.grant_role("federation$reader"), "FEDERATION$READER")
+        self.assertEqual(setup.grant_role('"role ""A"""'), '"role ""A"""')
+
+    def test_grant_stops_before_writing_on_cancel_or_unknown_installation(self):
+        self.cur.fetchall.return_value = [(7,)]
+        self.grant(answer="n")
+        with self.assertRaisesRegex(SystemExit, "active role ACCOUNTADMIN"):
+            self.grant(active_role="READER")
+        self.cur.fetchall.return_value = [(3,), (7,)]
+        with self.assertRaisesRegex(SystemExit, "supported LangSmith installation"):
+            self.grant()
+        self.assertTrue(
+            all(
+                c.args[0].startswith(("SELECT ", "SHOW "))
+                for c in self.cur.execute.call_args_list
+            )
+        )
+
+    def test_grant_with_listed_user_preserves_existing_identity(self):
+        self.cur.fetchall.side_effect = [[(7,)], [(PRINCIPAL,)]]
+        self.cur.fetchone.side_effect = [
+            ("ACCT", "ADMIN", "ACCOUNTADMIN", "WH"),
+            (PRINCIPAL,),
+        ]
+        with (
+            patch.object(sys, "argv", ["setup.py", "grant", "--user", "Exact.User"]),
+            patch(
+                "builtins.input",
+                side_effect=[
+                    "org-account",
+                    "admin",
+                    "WH",
+                    "sso",
+                    "reporting",
+                    "readers",
+                    "yes",
+                ],
+            ),
+        ):
+            setup.main()
+        self.cur.execute.assert_any_call(
+            "SELECT SYSTEM$GET_TAG(?, ?, 'USER')",
+            ("REPORTING.PUBLIC.LS_PRINCIPAL_ID", '"Exact.User"'),
+        )
+        self.assertFalse(
+            any(
+                c.args[0].startswith("ALTER USER")
+                for c in self.cur.execute.call_args_list
+            )
+        )
+        self.assertIn("Access granted to READERS", self.output.getvalue())
+
+    def test_invalid_or_inherited_tag_stops_before_grants(self):
+        for tag_rows in [
+            [],
+            [("not-a-uuid",)],
+            [("00000000-0000-0000-0000-000000000000",)],
+        ]:
+            self.cur.fetchone.side_effect = [(PRINCIPAL,)]
+            self.cur.fetchall.return_value = tag_rows
+            with (
+                self.subTest(tag_rows=tag_rows),
+                self.assertRaisesRegex(SystemExit, "direct UUID tag"),
+            ):
+                setup.grant_access(
+                    self.cur, setup.Installation(users=("Analyst",)), "READERS"
+                )
+            self.assertFalse(
+                any(
+                    c.args[0].startswith(("ALTER", "GRANT"))
+                    for c in self.cur.execute.call_args_list
+                )
+            )
+
+    def test_first_time_provisioners_agree_until_user_is_recreated(self):
+        assignments = []
+        for creation_time in (123, 123, 456):
+            self.cur.execute.reset_mock()
+            self.cur.fetchone.side_effect = [
+                (None,),
+                ("ORG", "ACCT", 111),
+                (creation_time,),
+            ]
+            self.cur.fetchall.return_value = [(PRINCIPAL,)]
+            setup.provision_user(self.cur, setup.Installation(), "Exact.User")
+            assignments.append(
+                next(
+                    c.args[0]
+                    for c in self.cur.execute.call_args_list
+                    if c.args[0].startswith("ALTER USER")
+                )
+            )
+        self.assertEqual(assignments[0], assignments[1])
+        self.assertNotEqual(assignments[0], assignments[2])
+
+    def test_grant_failure_names_retryable_step_without_exposing_sql(self):
+        from snowflake.connector import ProgrammingError
+
+        def reject_query_function(sql):
+            if sql.startswith("GRANT USAGE ON FUNCTION"):
+                raise ProgrammingError(
+                    "sensitive raw error", errno=1234, sfqid="failed-query"
+                )
+
+        self.cur.execute.side_effect = reject_query_function
+        self.cur.fetchall.return_value = [(3,)]
+        with self.assertRaisesRegex(
+            SystemExit, r"(?s)LANGSMITH_QUERY.*1234.*failed-query.*setup.py grant"
+        ) as stopped:
+            self.grant()
+        self.assertNotIn("sensitive raw error", str(stopped.exception))
+        self.assertNotIn("Access granted to", self.output.getvalue())
 
     def test_analyst_wizard_links_on_the_verified_session_without_settings(self):
         self.cur.fetchone.side_effect = [
@@ -313,6 +514,7 @@ class InstallerTests(unittest.TestCase):
                     "",
                     "",
                     "",
+                    "readers",
                     "y",
                 ],
                 ["private-token", "private-demo-key"],

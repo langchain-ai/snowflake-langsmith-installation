@@ -3,16 +3,18 @@
 import argparse
 import json
 import re
+import shlex
 import sys
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlparse
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_OID, UUID, uuid5
 
 import installer_terminal as ui
 from snowflake_client import (
     DEFAULT_DATABASE,
+    analyst_role,
     env,
     identifier,
     load_env,
@@ -23,6 +25,12 @@ from snowflake_client import (
 
 DEFAULT_HOST = "https://api.smith.langchain.com"
 DEFAULT_INTEGRATION = "LANGSMITH_ACCESS"
+QUERY_FUNCTION = "LANGSMITH_QUERY(STRING, ARRAY)"
+OAUTH_FUNCTIONS = (
+    "LANGSMITH_CONNECT()",
+    "LANGSMITH_CONFIRM(STRING)",
+    "LANGSMITH_DISCONNECT()",
+)
 
 
 def origin(value: str) -> str:
@@ -138,6 +146,157 @@ def preflight(config: Installation) -> None:
 
 def quoted_user(user: str) -> str:
     return '"' + user.replace('"', '""') + '"'
+
+
+def grant_role(value: str) -> str:
+    if re.fullmatch(r'"(?:[^"]|"")+"', value):
+        name = user_name(value[1:-1].replace('""', '"'))
+    elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]{0,254}", value):
+        name = value.upper()
+        value = name
+    else:
+        raise ValueError(
+            "Enter an account role name. Double-quote case-sensitive or special names."
+        )
+    analyst_role(name)
+    if name.upper() == "PUBLIC":
+        raise ValueError(
+            "Choose a restricted analyst role. PUBLIC includes every user."
+        )
+    return value
+
+
+def public_functions(mode: str) -> tuple[str, ...]:
+    return (*OAUTH_FUNCTIONS, QUERY_FUNCTION) if mode == "oauth" else (QUERY_FUNCTION,)
+
+
+def installed_mode(cur, database: str) -> str:
+    from snowflake.connector import Error
+
+    try:
+        cur.execute(
+            f"SHOW USER FUNCTIONS LIKE 'QUERY_ROWS' IN SCHEMA {database}.LANGSMITH_PRIVATE ->> "
+            """SELECT "max_num_arguments"::INTEGER FROM $1 WHERE "name" = 'QUERY_ROWS' AND "is_table_function" = 'Y'"""
+        )
+        helpers = cur.fetchall()
+    except Error as exc:
+        sys.exit(
+            f"Could not inspect the installation in {database}{ui.snowflake_error(exc)}."
+        )
+    # QUERY_ROWS takes SQL, project IDs and a nonce. OAuth adds four identity arguments.
+    if helpers == [(3,)]:
+        return "shared-key"
+    if helpers == [(7,)]:
+        return "oauth"
+    sys.exit(
+        f"Could not identify a complete, supported LangSmith installation in {database}."
+    )
+
+
+def review_access(config: Installation, role: str) -> None:
+    print(
+        f"  {role} gets USAGE on {config.database}, {config.schema} and these functions."
+    )
+    for signature in public_functions(config.mode):
+        print(f"    {config.schema}.{signature}")
+    if config.users:
+        print(f"  Provision missing OAuth identity tags for {', '.join(config.users)}.")
+    if config.mode == "shared-key":
+        print(
+            "  Everyone who can call the query function gets the service key’s access."
+        )
+
+
+def provision_user(cur, config: Installation, name: str) -> None:
+    tag = f"{config.schema}.LS_PRINCIPAL_ID"
+    user = quoted_user(name)
+    cur.execute("SELECT SYSTEM$GET_TAG(?, ?, 'USER')", (tag, user))
+    if cur.fetchone()[0] is None:
+        # Concurrent first-time grants must choose the same UUID. Recreating either
+        # object gives it a new creation timestamp and therefore a fresh principal.
+        cur.execute(
+            f"SHOW TAGS LIKE 'LS_PRINCIPAL_ID' IN SCHEMA {config.schema} ->> "
+            """SELECT CURRENT_ORGANIZATION_NAME(), CURRENT_ACCOUNT(), DATE_PART(epoch_nanosecond, "created_on")
+               FROM $1 WHERE "name" = 'LS_PRINCIPAL_ID'"""
+        )
+        tag_identity = cur.fetchone()
+        cur.execute(
+            f"SHOW USERS STARTS WITH {sql_str(name)} LIMIT 1 ->> "
+            f"""SELECT DATE_PART(epoch_nanosecond, "created_on") FROM $1 WHERE "name" = {sql_str(name)}"""
+        )
+        user_identity = cur.fetchone()
+        if (
+            not tag_identity
+            or not user_identity
+            or None in (*tag_identity, *user_identity)
+        ):
+            raise ValueError(f"Could not identify {tag} and Snowflake user {user}.")
+        principal = uuid5(
+            NAMESPACE_OID, json.dumps([*tag_identity, tag, name, *user_identity])
+        )
+        cur.execute(f"ALTER USER {user} SET TAG {tag} = '{principal}'")
+
+    # This is the same allowlist and manual assignment the public wrappers see.
+    cur.execute(
+        f"SELECT TAG_VALUE FROM {config.private}.DIRECT_USER_TAGS WHERE OBJECT_NAME COLLATE 'utf8' = ?",
+        (name,),
+    )
+    rows = cur.fetchall()
+    if len(rows) == 1:
+        value = rows[0][0]
+        try:
+            parsed = UUID(value) if isinstance(value, str) else None
+        except ValueError:
+            parsed = None
+        if parsed and parsed.int and str(parsed) == value.lower():
+            return
+    raise ValueError(
+        f"Check the direct UUID tag for {user} and its membership in the installed federation user list."
+    )
+
+
+def check_grantee(cur, role: str) -> None:
+    from snowflake.connector import Error
+
+    try:
+        cur.execute(f"SHOW GRANTS TO ROLE {role}")
+    except Error as exc:
+        sys.exit(
+            f"Could not inspect analyst role {role}{ui.snowflake_error(exc)}. Choose an existing account role."
+        )
+
+
+def grant_access(cur, config: Installation, role: str) -> None:
+    from snowflake.connector import Error
+
+    functions = [
+        f"FUNCTION {config.schema}.{sig}" for sig in public_functions(config.mode)
+    ]
+    step = f"inspect {config.mode} functions in {config.database}"
+    try:
+        for function in functions:
+            cur.execute(f"DESCRIBE {function}")
+        for user in config.users:
+            step = f"provision user {quoted_user(user)}"
+            provision_user(cur, config, user)
+            ui.done(f"Verified the direct identity tag for {quoted_user(user)}.")
+        for obj in [
+            f"DATABASE {config.database}",
+            f"SCHEMA {config.schema}",
+            *functions,
+        ]:
+            step = f"grant {role} usage on {obj}"
+            cur.execute(f"GRANT USAGE ON {obj} TO ROLE {role}")
+            ui.done(f"Granted {role} usage on {obj}.")
+    except (Error, ValueError, KeyboardInterrupt) as exc:
+        details = ui.snowflake_error(exc) if isinstance(exc, Error) else f" {exc}"
+        retry = ["setup.py", "grant", "--database", config.database, "--role", role]
+        for name in config.users:
+            retry.append(f"--user={name}")
+        sys.exit(
+            f"Could not {step}.{details}\nEarlier statements may have committed. "
+            f"After correcting the issue, rerun {shlex.join(retry)}"
+        )
 
 
 def setup_statements(config: Installation, refresh: bool = False) -> list[str]:
@@ -261,12 +420,7 @@ def check_target(cur, config: Installation, refresh: bool = False) -> None:
                 f"Future grants in {scope}; stop and choose an isolated target before installing or refreshing."
             )
     if refresh:
-        for signature in (
-            "LANGSMITH_CONNECT()",
-            "LANGSMITH_CONFIRM(STRING)",
-            "LANGSMITH_DISCONNECT()",
-            "LANGSMITH_QUERY(STRING, ARRAY)",
-        ):
+        for signature in public_functions(config.mode):
             cur.execute(f"DESCRIBE FUNCTION {config.schema}.{signature}")
 
 
@@ -427,6 +581,9 @@ def guided_install() -> None:
             database=ui.ask("Existing database", DEFAULT_DATABASE, validate=identifier),
             integration=new_integration(cur),
         )
+        print("  Choose an existing analyst role with access to its query warehouse.")
+        role_to_grant = ui.ask("Grant to analyst role", validate=grant_role)
+        check_grantee(cur, role_to_grant)
         print()
         rows = [
             ("Snowflake account", account),
@@ -449,40 +606,52 @@ def guided_install() -> None:
             rows.append(("Workspace UUID", config.tenant_id))
         for label, value in rows:
             print(f"  {label:<22}  {value}")
-        print("\n  Snowflake commits each object as it is created.")
-        if not ui.confirm("Install these objects?", "n"):
+        print()
+        review_access(config, role_to_grant)
+        print("  Snowflake commits each statement individually.")
+        if not ui.confirm("Install and grant access?", "n"):
             print("Installation cancelled before creating objects.")
             return
 
         ui.section(4, "Installing")
         apply_installation(cur, config, progress=ui.done)
+        grant_access(cur, config, role_to_grant)
     print("\n" + ui.style("Installation complete", "1;32"))
     print(f"  Account           {account}")
     print(f"  Query function    {config.schema}.LANGSMITH_QUERY")
     print(f"  Integration       {config.integration}")
-    print(
-        "  Next              Inspect effective grants before enabling analyst access."
-    )
+    print(f"  Analyst role      {role_to_grant}")
     if config.mode == "oauth":
         print(
-            "\n  1. As the administrator, check each user’s direct LS_PRINCIPAL_ID tag."
-        )
-        print(
-            "     For each untagged user, run their statement below. Keep any existing assignment."
-        )
-        for name in config.users:
-            print(
-                f"     ALTER USER {quoted_user(name)} SET TAG {config.schema}.LS_PRINCIPAL_ID = '{uuid4()}';"
-            )
-        print(
-            "\n  2. Grant the analyst role access to the public functions as described in the README."
-        )
-        print(
-            f"     Ask each analyst to run this in their own private terminal and select {config.database}:"
+            f"\n  Each listed analyst can now link in their own private terminal "
+            f"using {role_to_grant} and {config.database}."
         )
         print(
             "     uv run --no-project --with-requirements requirements.txt link.py link"
         )
+
+
+def guided_grant(args) -> None:
+    print(ui.style("Grant access to an installed LangSmith database", "1"))
+    with ExitStack() as stack:
+        cur, _ = ui.verified_session(stack, required_role="ACCOUNTADMIN")
+        database = args.database or ui.ask(
+            "Installed database", DEFAULT_DATABASE, validate=identifier
+        )
+        role = args.role or ui.ask("Grant to analyst role", validate=grant_role)
+        check_grantee(cur, role)
+        mode = installed_mode(cur, database)
+        if mode == "shared-key" and args.user:
+            sys.exit("User identity tags apply only to OAuth installations.")
+        config = Installation(
+            database=database, mode=mode, users=tuple(dict.fromkeys(args.user))
+        )
+        review_access(config, role)
+        if ui.confirm("Apply these grants?", "n"):
+            grant_access(cur, config, role)
+            ui.done(f"Access granted to {role} in {database}.")
+        else:
+            print("Grant cancelled.")
 
 
 def main() -> None:
@@ -498,6 +667,18 @@ def main() -> None:
         action="store_true",
         help="Install from environment or .env settings without prompts",
     )
+    grant = commands.add_parser(
+        "grant", help="Grant an existing analyst role access as ACCOUNTADMIN"
+    )
+    grant.add_argument("--database", type=identifier, help="Installed database")
+    grant.add_argument("--role", type=grant_role, help="Existing analyst account role")
+    grant.add_argument(
+        "--user",
+        type=user_name,
+        action="append",
+        default=[],
+        help="Provision an already listed OAuth federation user (repeatable)",
+    )
     for name, help_text in (
         ("refresh", "Update an existing OAuth installation"),
         ("preflight", "Check LangSmith access for the configured service key"),
@@ -507,17 +688,20 @@ def main() -> None:
         commands.add_parser(name, help=help_text)
     args = parser.parse_args()
     command = args.command
-    if command == "install" and (
-        args.interactive or (sys.stdin.isatty() and not args.non_interactive)
+    if (
+        command == "grant"
+        or command == "install"
+        and (args.interactive or (sys.stdin.isatty() and not args.non_interactive))
     ):
         if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
-            parser.error(
-                "Guided installation requires a private terminal. Use --non-interactive for automation."
-            )
+            parser.error(f"Guided {command} requires a private terminal.")
         try:
-            guided_install()
+            if command == "grant":
+                guided_grant(args)
+            else:
+                guided_install()
         except (KeyboardInterrupt, EOFError):
-            sys.exit("\nInstallation cancelled.")
+            sys.exit(f"\n{command.capitalize()} cancelled.")
         return
 
     load_env(Path(__file__).with_name(".env"))
