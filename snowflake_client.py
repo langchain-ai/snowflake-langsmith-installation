@@ -4,8 +4,11 @@ import getpass
 import os
 import re
 import sys
+import warnings
 from contextlib import closing, contextmanager
 from pathlib import Path
+
+DEFAULT_DATABASE = "LANGSMITH_TEST"
 
 
 def load_env(path: Path) -> None:
@@ -36,12 +39,18 @@ def sql_str(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
-@contextmanager
-def session(*, analyst=False, allow_interactive_auth=True):
-    role = env("SNOWFLAKE_ROLE").strip()
-    if not role:
-        sys.exit("Set SNOWFLAKE_ROLE explicitly")
-    if analyst and role.strip('"').upper() in {
+def hidden_input(prompt: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt)
+        except getpass.GetPassWarning:
+            sys.exit("Secret input requires a terminal that can hide what you type.")
+
+
+def analyst_role(role: str) -> str:
+    role = role.strip()
+    if not role or role.strip('"').upper() in {
         "ACCOUNTADMIN",
         "SECURITYADMIN",
         "USERADMIN",
@@ -49,7 +58,20 @@ def session(*, analyst=False, allow_interactive_auth=True):
         "ORGADMIN",
         "GLOBALORGADMIN",
     }:
-        sys.exit("Use a non-admin analyst role for this client")
+        raise ValueError("Use a non-admin analyst role for this client")
+    return role
+
+
+@contextmanager
+def session(*, analyst=False, allow_interactive_auth=True):
+    role = env("SNOWFLAKE_ROLE").strip()
+    if not role:
+        sys.exit("Set SNOWFLAKE_ROLE explicitly")
+    if analyst:
+        try:
+            analyst_role(role)
+        except ValueError as exc:
+            sys.exit(str(exc))
     env("SF_TEST_DATABASE")
     kwargs = {
         "account": env("SNOWFLAKE_ACCOUNT"),
@@ -64,7 +86,7 @@ def session(*, analyst=False, allow_interactive_auth=True):
         sys.exit(
             "Browser sign-in needs an interactive terminal. Use the wizard or supply unattended Snowflake credentials."
         )
-    if authenticator != "externalbrowser":
+    if authenticator.lower() != "externalbrowser":
         kwargs["password"] = env("SNOWFLAKE_PASSWORD")
         passcode = env("SNOWFLAKE_PASSCODE", required=False)
         if not passcode and env("SNOWFLAKE_MFA", required=False).lower() in (
@@ -76,19 +98,17 @@ def session(*, analyst=False, allow_interactive_auth=True):
                 sys.exit(
                     "Supply SNOWFLAKE_PASSCODE for unattended MFA or run the guided installer."
                 )
-            passcode = getpass.getpass(
+            passcode = hidden_input(
                 "Snowflake MFA code (from your authenticator app): "
             ).strip()
         if passcode:
             kwargs["passcode"] = passcode
-    with connection(kwargs) as cur:
-        if analyst:
-            cur.execute("USE SECONDARY ROLES NONE")
+    with connection(kwargs, analyst=analyst) as cur:
         yield cur
 
 
 @contextmanager
-def connection(options):
+def connection(options, *, analyst=False):
     import snowflake.connector
 
     with (
@@ -99,6 +119,8 @@ def connection(options):
         ) as conn,
         conn.cursor() as cur,
     ):
+        if analyst:
+            cur.execute("USE SECONDARY ROLES NONE")
         yield cur
 
 

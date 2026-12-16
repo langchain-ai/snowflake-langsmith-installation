@@ -3,7 +3,7 @@ USE DATABASE LANGSMITH_TEST;
 
 CREATE SCHEMA LANGSMITH_TEST.LANGSMITH_PRIVATE;
 
-CREATE NETWORK RULE LANGSMITH_TEST.LANGSMITH_PRIVATE.EGRESS MODE = EGRESS TYPE = HOST_PORT VALUE_LIST = ('api.smith.langchain.com', 'connector.example');
+CREATE NETWORK RULE LANGSMITH_TEST.LANGSMITH_PRIVATE.EGRESS MODE = EGRESS TYPE = HOST_PORT VALUE_LIST = ('api.smith.langchain.com');
 
 CREATE SECRET LANGSMITH_TEST.LANGSMITH_PRIVATE.CREDENTIAL TYPE = GENERIC_STRING SECRET_STRING = 'REPLACE_LS_INSTALLATION_SECRET';
 
@@ -33,7 +33,7 @@ from uuid import UUID
 import _snowflake
 import requests
 
-BROKER = "https://connector.example"
+BROKER = "https://api.smith.langchain.com"
 
 
 def broker(action, account, user, session, nonce, principal_id, code=None):
@@ -142,7 +142,7 @@ from uuid import UUID
 import _snowflake
 import requests
 
-BROKER = "https://connector.example"
+BROKER = "https://api.smith.langchain.com"
 
 
 def broker(action, account, user, session, nonce, principal_id, code=None):

@@ -1,12 +1,10 @@
 """Terminal input and progress for the guided Snowflake installation."""
 
-import getpass
 import os
 import re
 import sys
-import warnings
 
-from snowflake_client import connection
+from snowflake_client import analyst_role, connection, hidden_input
 
 
 def style(text, code):
@@ -19,8 +17,8 @@ def style(text, code):
     return text
 
 
-def section(number, title):
-    print("\n" + style(f"[{number}/4]  {title}", "1;36"))
+def section(number, title, total=4):
+    print("\n" + style(f"[{number}/{total}]  {title}", "1;36"))
 
 
 def done(message):
@@ -46,14 +44,7 @@ def ask(
     prompt = f"  {label:<22}{hint} › "
     while True:
         if secret:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                try:
-                    value = getpass.getpass(prompt)
-                except getpass.GetPassWarning:
-                    sys.exit(
-                        "Secret input requires a terminal that can hide what you type."
-                    )
+            value = hidden_input(prompt)
         else:
             value = input(prompt)
             if not verbatim:
@@ -93,12 +84,26 @@ def snowflake_error(exc):
     return f" ({', '.join(details)})" if details else ""
 
 
-def verified_session(stack):
+def verified_session(stack, *, analyst=False):
     from snowflake.connector import Error
 
-    previous = {}
+    previous = (
+        {
+            key: os.environ.get("SNOWFLAKE_" + key.upper())
+            for key in ("account", "user", "role", "warehouse")
+        }
+        if analyst
+        else {}
+    )
     while True:
-        print("  Use the account identifier from Snowflake and your installation role.")
+        if analyst:
+            print(
+                "  Sign in as yourself with the analyst role your administrator granted."
+            )
+        else:
+            print(
+                "  Use the account identifier from Snowflake and your installation role."
+            )
         options = {
             "account": ask(
                 "Account identifier",
@@ -106,9 +111,19 @@ def verified_session(stack):
                 validate=account_identifier,
             ),
             "user": ask("Username", previous.get("user")),
-            "role": ask("Installer role", previous.get("role")),
-            "warehouse": ask("Warehouse", previous.get("warehouse", "COMPUTE_WH")),
+            "role": ask(
+                "Analyst role" if analyst else "Installer role",
+                previous.get("role"),
+                validate=analyst_role if analyst else None,
+            ),
         }
+        warehouse = ask(
+            "Warehouse",
+            previous.get("warehouse") or "",
+            hint=None if previous.get("warehouse") else " [Snowflake user default]",
+        )
+        if warehouse:
+            options["warehouse"] = warehouse
         previous = options.copy()
         print(
             "  sso = browser SSO · mfa = password + code · password · pat = access token"
@@ -123,11 +138,32 @@ def verified_session(stack):
             if method == "mfa":
                 options["passcode"] = ask("MFA code", secret=True)
         try:
-            cur = stack.enter_context(connection(options))
+            cur = stack.enter_context(connection(options, analyst=analyst))
             cur.execute(
                 "SELECT CURRENT_ACCOUNT(), CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE()"
             )
-            identity = cur.fetchone()
+            account, user, role, warehouse = cur.fetchone()
+            if analyst:
+                try:
+                    analyst_role(role)
+                except ValueError as exc:
+                    sys.exit(str(exc))
+            while not warehouse:
+                print(
+                    "  This session has no active warehouse. Enter one your role can use."
+                )
+                selected = ask("Warehouse")
+                try:
+                    cur.execute("USE WAREHOUSE IDENTIFIER(?)", (selected,))
+                except Error as exc:
+                    problem(
+                        "Cannot select that warehouse"
+                        + snowflake_error(exc)
+                        + ". Check its name and your role’s USAGE grant."
+                    )
+                    continue
+                cur.execute("SELECT CURRENT_WAREHOUSE()")
+                warehouse = cur.fetchone()[0]
         except Error as exc:
             stack.close()
             problem(
@@ -138,8 +174,8 @@ def verified_session(stack):
             if not confirm("Retry connection?", "y"):
                 sys.exit("Installation cancelled before creating objects.")
         else:
-            done(f"Connected to {identity[0]} as {identity[1]} ({identity[2]}).")
-            return cur, identity
+            done(f"Connected to {account} as {user} ({role}) using {warehouse}.")
+            return cur, (account, user, role, warehouse)
 
 
 def account_identifier(value):

@@ -144,6 +144,13 @@ class InstallerTests(unittest.TestCase):
             setup.main()
 
     def test_guided_oauth_installs_reviewed_targets_and_hides_credentials(self):
+        self.cur.fetchone.side_effect = [
+            ("ACCT", 'Admin."User', "INSTALLER", "USER_DEFAULT_WH"),
+            (1,),
+            None,
+            None,
+            None,
+        ]
         self.wizard(
             [
                 "org-account",
@@ -154,11 +161,13 @@ class InstallerTests(unittest.TestCase):
                 "",
                 "",
                 "http://invalid",
-                "https://connector.example",
+                "",
+                "",
                 "Analyst,One",
                 "",
                 "invalid db",
                 "reporting",
+                "existing_access",
                 "my_access",
                 "yes",
             ],
@@ -179,7 +188,22 @@ class InstallerTests(unittest.TestCase):
             )
         )
         self.assertEqual(self.connect.call_args.kwargs["passcode"], "private-mfa")
+        self.assertNotIn("warehouse", self.connect.call_args.kwargs)
         output = self.output.getvalue()
+        self.assertIn("EXISTING_ACCESS already exists", output)
+        self.assertIn("USER_DEFAULT_WH", output)
+        self.assertIn("service key’s access", output)
+        self.assertIn("link.py link", output)
+        self.assertRegex(
+            output,
+            r"""ALTER USER "Admin\.""User" SET TAG REPORTING\.PUBLIC\.LS_PRINCIPAL_ID = '[a-f0-9-]{36}';""",
+        )
+        self.assertIn(
+            'ALTER USER "Analyst,One" SET TAG REPORTING.PUBLIC.LS_PRINCIPAL_ID', output
+        )
+        self.assertTrue(
+            any('BROKER = "https://api.smith.langchain.com"' in s for s in sql)
+        )
         self.assertIn("Installation complete", output)
         self.assertIn("Analyst,One", output)
         self.assertIn("HTTPS origin", output)
@@ -220,6 +244,53 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertNotIn("private-demo-key", self.output.getvalue())
         self.assertIn("cancelled", self.output.getvalue())
+
+    def test_analyst_wizard_links_on_the_verified_session_without_settings(self):
+        self.cur.fetchone.side_effect = [
+            ("ACCT", "ANALYST", "READER", None),
+            ("REPORT_WH",),
+            ("Confirmed",),
+        ]
+        self.cur.fetchall.return_value = [("https://signin.example",)]
+        with (
+            patch.object(sys, "argv", ["link.py", "link"]),
+            patch(
+                "builtins.input",
+                side_effect=[
+                    "org-account",
+                    "analyst",
+                    "SYSADMIN",
+                    "READER",
+                    "",
+                    "mfa",
+                    "REPORT_WH",
+                    "reporting",
+                ],
+            ),
+            patch(
+                "getpass.getpass",
+                side_effect=["private-password", "private-mfa", "private-code"],
+            ),
+        ):
+            link.main()
+        self.assertEqual(self.connect.call_count, 1)
+        self.assertEqual(self.connect.call_args.kwargs["role"], "READER")
+        self.assertNotIn("warehouse", self.connect.call_args.kwargs)
+        calls = self.cur.execute.call_args_list
+        self.assertEqual(calls[0], call("USE SECONDARY ROLES NONE"))
+        self.assertIn(call("USE WAREHOUSE IDENTIFIER(?)", ("REPORT_WH",)), calls)
+        self.assertEqual(
+            calls[-3:],
+            [
+                call("ALTER SESSION SET USE_CACHED_RESULT = FALSE"),
+                call("SELECT REPORTING.PUBLIC.LANGSMITH_CONNECT()"),
+                call("SELECT REPORTING.PUBLIC.LANGSMITH_CONFIRM(?)", ("private-code",)),
+            ],
+        )
+        output = self.output.getvalue()
+        self.assertIn("Linked.", output)
+        self.assertIn("non-admin analyst role", output)
+        self.assertNotIn("private-", output)
 
     def test_ddl_error_reports_object_without_exposing_sql_or_retrying(self):
         from snowflake.connector import ProgrammingError
@@ -504,15 +575,21 @@ class HandlerTests(unittest.TestCase):
         ):
             action("confirm", "a", "alice", "456", "nonce", PRINCIPAL, "private-code")
 
-    @patch("link.getpass.getpass", return_value="private-code")
+    @patch("getpass.getpass", return_value="private-code")
     def test_smoke_confirm_uses_server_bind_without_displaying_code(self, prompt):
         cur = MagicMock()
         cur.fetchone.side_effect = [("Pending",), ("Confirmed",)]
         with patch("builtins.print") as output, patch("link.time.sleep"):
-            link.confirm(cur)
+            link.confirm(cur, link.configured_schema())
         self.assertEqual(
             cur.execute.call_args_list,
-            [call(f"SELECT {link.SCHEMA}.LANGSMITH_CONFIRM(?)", ("private-code",))] * 2,
+            [
+                call(
+                    f"SELECT {link.configured_schema()}.LANGSMITH_CONFIRM(?)",
+                    ("private-code",),
+                )
+            ]
+            * 2,
         )
         output.assert_not_called()
 
@@ -571,13 +648,25 @@ class HandlerTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             setup.setup_statements(setup.Installation(mode="shared-key"), refresh=True)
 
-    @patch("link.getpass.getpass", return_value="code")
+    @patch("getpass.getpass", return_value="code")
     @patch("link.session")
     def test_link_closes_without_querying_or_unlinking(self, connect, prompt):
         cur = connect.return_value.__enter__.return_value
         cur.fetchall.return_value = [("https://example.test",)]
         cur.fetchone.return_value = ("Confirmed",)
         with (
+            patch.dict(
+                "os.environ",
+                {
+                    "SNOWFLAKE_ACCOUNT": "a",
+                    "SNOWFLAKE_USER": "analyst",
+                    "SNOWFLAKE_ROLE": "analyst_role",
+                    "SNOWFLAKE_WAREHOUSE": "wh",
+                    "SF_TEST_DATABASE": "db",
+                    "SNOWFLAKE_AUTHENTICATOR": "externalbrowser",
+                },
+                clear=True,
+            ),
             patch.object(sys, "argv", ["link.py", "link"]),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(sys.stdout, "isatty", return_value=True),
@@ -589,11 +678,11 @@ class HandlerTests(unittest.TestCase):
             [c.args for c in cur.execute.call_args_list],
             [
                 ("ALTER SESSION SET USE_CACHED_RESULT = FALSE",),
-                (f"SELECT {link.SCHEMA}.LANGSMITH_CONNECT()",),
-                (f"SELECT {link.SCHEMA}.LANGSMITH_CONFIRM(?)", ("code",)),
+                ("SELECT DB.PUBLIC.LANGSMITH_CONNECT()",),
+                ("SELECT DB.PUBLIC.LANGSMITH_CONFIRM(?)", ("code",)),
             ],
         )
-        connect.return_value.__exit__.assert_called_once_with(None, None, None)
+        connect.return_value.__exit__.assert_called_once()
 
     @patch("link.session")
     def test_query_and_unlink_are_separate(self, connect):
@@ -606,7 +695,7 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual(
                 [c.args[0] for c in cur.execute.call_args_list],
                 [
-                    f"USE SCHEMA {link.SCHEMA}",
+                    f"USE SCHEMA {link.configured_schema()}",
                     "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
                     "SELECT data",
                 ],
@@ -617,7 +706,7 @@ class HandlerTests(unittest.TestCase):
                 [c.args[0] for c in cur.execute.call_args_list],
                 [
                     "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
-                    f"SELECT {link.SCHEMA}.LANGSMITH_DISCONNECT()",
+                    f"SELECT {link.configured_schema()}.LANGSMITH_DISCONNECT()",
                 ],
             )
 

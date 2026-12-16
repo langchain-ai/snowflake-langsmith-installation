@@ -1,22 +1,33 @@
 """Link, query, or unlink as a Snowflake analyst."""
 
 import argparse
-import getpass
+import os
 import sys
 import time
-import warnings
+from contextlib import ExitStack
 from pathlib import Path
 
-from snowflake_client import env, identifier, load_env, run, session, sql_str
+import installer_terminal as ui
+from snowflake_client import (
+    DEFAULT_DATABASE,
+    env,
+    identifier,
+    load_env,
+    run,
+    session,
+    sql_str,
+)
 
 if __name__ == "__main__":
     load_env(Path(__file__).with_name(".env.analyst"))
-SCHEMA = identifier(env("SF_TEST_DATABASE", "LANGSMITH_TEST")) + ".PUBLIC"
-DAYS = int(env("LS_LOOKBACK_DAYS", "7"))
+
+
+def configured_schema() -> str:
+    return identifier(env("SF_TEST_DATABASE", DEFAULT_DATABASE)) + ".PUBLIC"
 
 
 def ls_call(sql: str) -> str:
-    return f"TABLE({SCHEMA}.LANGSMITH_QUERY({sql_str(sql)}, ARRAY_CONSTRUCT({sql_str(env('LS_PROJECT_ID'))})))"
+    return f"TABLE({configured_schema()}.LANGSMITH_QUERY({sql_str(sql)}, ARRAY_CONSTRUCT({sql_str(env('LS_PROJECT_ID'))})))"
 
 
 def print_rows(cur, rows) -> None:
@@ -28,7 +39,8 @@ def print_rows(cur, rows) -> None:
 
 
 def test_queries() -> list[tuple[str, str]]:
-    window = f"start_time >= now() - INTERVAL '{DAYS} days'"
+    days = int(env("LS_LOOKBACK_DAYS", "7"))
+    window = f"start_time >= now() - INTERVAL '{days} days'"
     tests = [
         (
             "a) smoke test: run counts by type",
@@ -71,14 +83,12 @@ SELECT t.*, ls.runs, ls.cost FROM ls JOIN {join_table} t ON t.{join_column}::str
     return tests
 
 
-def confirm(cur) -> None:
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        code = getpass.getpass("Private confirmation code from the browser: ").strip()
+def confirm(cur, schema: str) -> None:
+    code = ui.ask("Browser confirmation code", secret=True).strip()
     if not code:
         raise ValueError("A confirmation code is required")
     for attempt in range(4):
-        cur.execute(f"SELECT {SCHEMA}.LANGSMITH_CONFIRM(?)", (code,))
+        cur.execute(f"SELECT {schema}.LANGSMITH_CONFIRM(?)", (code,))
         status = cur.fetchone()
         if status == ("Confirmed",):
             return
@@ -89,33 +99,81 @@ def confirm(cur) -> None:
         time.sleep(5 * (attempt + 1))
 
 
+def has_analyst_settings() -> bool:
+    required = (
+        "SNOWFLAKE_ACCOUNT",
+        "SNOWFLAKE_USER",
+        "SNOWFLAKE_ROLE",
+        "SNOWFLAKE_WAREHOUSE",
+        "SF_TEST_DATABASE",
+    )
+    browser = os.getenv("SNOWFLAKE_AUTHENTICATOR", "").lower() == "externalbrowser"
+    return all(os.getenv(key) for key in required) and (
+        browser or bool(os.getenv("SNOWFLAKE_PASSWORD"))
+    )
+
+
 def link() -> None:
     if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
         sys.exit(
             "OAuth linking requires a private, unrecorded interactive terminal; do not redirect its output."
         )
-    with session(analyst=True) as cur:
-        run(cur, "ALTER SESSION SET USE_CACHED_RESULT = FALSE")
-        url = run(cur, f"SELECT {SCHEMA}.LANGSMITH_CONNECT()")[0][0]
-        print(f"Open your private link and authorize: {url}")
-        confirm(cur)
+    from snowflake.connector import Error
+
+    print(ui.style("Link your LangSmith account to Snowflake", "1"))
+    ui.section(1, "Snowflake analyst connection", total=2)
+    try:
+        with ExitStack() as stack:
+            if has_analyst_settings():
+                cur = stack.enter_context(session(analyst=True))
+                schema = configured_schema()
+                ui.done(f"Connected using your analyst settings for {schema}.")
+            else:
+                cur, _ = ui.verified_session(stack, analyst=True)
+                database = ui.ask(
+                    "Installed database",
+                    os.getenv("SF_TEST_DATABASE") or DEFAULT_DATABASE,
+                    validate=identifier,
+                )
+                schema = f"{database}.PUBLIC"
+            ui.section(2, "Authorize in LangSmith", total=2)
+            run(cur, "ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+            url = run(cur, f"SELECT {schema}.LANGSMITH_CONNECT()")[0][0]
+            print(
+                "  Open your private link. Verify the sign-in host and workspace, then authorize as yourself."
+            )
+            print(f"  {url}")
+            confirm(cur, schema)
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nLinking cancelled.")
+    except Error as exc:
+        if "Already linked" in str(exc):
+            sys.exit(
+                "This Snowflake user is already linked. Open a fresh session to query LangSmith."
+            )
+        sys.exit(
+            "Linking failed"
+            + ui.snowflake_error(exc)
+            + ". Check your Snowflake sign-in, installed database, identity tag and analyst grants."
+        )
+    except ValueError as exc:
+        sys.exit(str(exc))
+    ui.done(f"Linked. You can query {schema}.LANGSMITH_QUERY as this Snowflake user.")
     print(
-        "Linked. Other sessions for this Snowflake user can now query. By default, link "
-        "again after 30 days without successful credential use or 90 days from browser "
-        "approval, whichever comes first. Your region may require linking sooner."
+        "  By default, link again after 30 idle days or 90 days from browser approval, whichever comes first. Your region may require linking sooner."
     )
 
 
 def unlink() -> None:
     with session(analyst=True) as cur:
         run(cur, "ALTER SESSION SET USE_CACHED_RESULT = FALSE")
-        run(cur, f"SELECT {SCHEMA}.LANGSMITH_DISCONNECT()")
+        run(cur, f"SELECT {configured_schema()}.LANGSMITH_DISCONNECT()")
     print("Disconnected")
 
 
 def test() -> None:
     with session(analyst=True) as cur:
-        run(cur, f"USE SCHEMA {SCHEMA}")
+        run(cur, f"USE SCHEMA {configured_schema()}")
         run(cur, "ALTER SESSION SET USE_CACHED_RESULT = FALSE")
         for title, statement in test_queries():
             print(f"== {title}")
