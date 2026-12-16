@@ -226,6 +226,10 @@ class InstallerTests(unittest.TestCase):
             any('BROKER = "https://api.smith.langchain.com"' in s for s in sql)
         )
         self.assertIn("Installation complete", output)
+        self.assertIn(
+            "setup.py grant --database REPORTING",
+            output.partition("Installation complete")[2],
+        )
         self.assertIn("Analyst,One", output)
         self.assertIn("HTTPS origin", output)
         self.assertIn("identifier", output)
@@ -492,6 +496,93 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Linked.", output)
         self.assertIn("non-admin analyst role", output)
         self.assertNotIn("private-", output)
+
+    def test_relink_checks_disconnect_before_connecting_on_the_same_session(self):
+        for consent, status in [("y", "Disconnected"), ("", None), ("y", "Unexpected")]:
+            with self.subTest(consent=consent, status=status):
+                self.connect.reset_mock()
+                self.cur.fetchone.side_effect = [
+                    ("ACCT", "ME", "READER", "WH"),
+                    ("Confirmed",),
+                ]
+                self.cur.fetchall.side_effect = [
+                    [],
+                    [("ACCT", "ME")],
+                    [(status,)],
+                    [("https://signin.example",)],
+                ]
+                with (
+                    patch.object(sys, "argv", ["link.py", "relink"]),
+                    patch(
+                        "builtins.input",
+                        side_effect=[
+                            "acct",
+                            "me",
+                            "reader",
+                            "wh",
+                            "sso",
+                            "reporting",
+                            consent,
+                        ],
+                    ),
+                    patch("getpass.getpass", return_value="private-code"),
+                ):
+                    if status == "Unexpected":
+                        with self.assertRaisesRegex(
+                            SystemExit, "did not confirm the disconnect"
+                        ):
+                            link.main()
+                    else:
+                        link.main()
+                self.connect.assert_called_once()
+                actions = [
+                    c.args
+                    for c in self.cur.execute.call_args_list
+                    if "REPORTING.PUBLIC.LANGSMITH_" in c.args[0]
+                ]
+                expected = []
+                if consent == "y":
+                    expected.append(("SELECT REPORTING.PUBLIC.LANGSMITH_DISCONNECT()",))
+                if status == "Disconnected":
+                    expected.extend(
+                        [
+                            ("SELECT REPORTING.PUBLIC.LANGSMITH_CONNECT()",),
+                            (
+                                "SELECT REPORTING.PUBLIC.LANGSMITH_CONFIRM(?)",
+                                ("private-code",),
+                            ),
+                        ]
+                    )
+                self.assertEqual(actions, expected)
+
+    def test_secure_connect_error_names_the_function_without_guessing_or_disconnecting(
+        self,
+    ):
+        from snowflake.connector import ProgrammingError
+
+        def reject_connect(statement):
+            if "LANGSMITH_CONNECT()" in statement:
+                raise ProgrammingError(
+                    "sensitive raw exception", errno=100357, sfqid="failed-query"
+                )
+
+        self.cur.execute.side_effect = reject_connect
+        self.cur.fetchone.side_effect = [("ACCT", "ME", "READER", "WH")]
+        with (
+            patch(
+                "builtins.input",
+                side_effect=["acct", "me", "reader", "wh", "sso", "reporting"],
+            ),
+            self.assertRaisesRegex(
+                SystemExit,
+                r"REPORTING.PUBLIC.LANGSMITH_CONNECT\(\).*100357.*failed-query.*If this user has already linked",
+            ) as stopped,
+        ):
+            link.link()
+        self.assertNotIn("sensitive raw exception", str(stopped.exception))
+        self.assertFalse(
+            any("DISCONNECT()" in c.args[0] for c in self.cur.execute.call_args_list)
+        )
 
     def test_ddl_error_reports_object_without_exposing_sql_or_retrying(self):
         from snowflake.connector import ProgrammingError
@@ -903,6 +994,7 @@ class HandlerTests(unittest.TestCase):
                 ],
             )
             cur.execute.reset_mock()
+            cur.fetchall.return_value = [("Disconnected",)]
             link.unlink()
             self.assertEqual(
                 [c.args[0] for c in cur.execute.call_args_list],

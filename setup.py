@@ -629,6 +629,13 @@ def guided_install() -> None:
         print(
             "     uv run --no-project --with-requirements requirements.txt link.py link"
         )
+    print(
+        "\n  To grant access to another role later, run this command and sign in as ACCOUNTADMIN."
+    )
+    print(
+        "     uv run --python 3.14 --no-project --with-requirements requirements.txt "
+        f"setup.py grant --database {config.database}"
+    )
 
 
 def guided_grant(args) -> None:

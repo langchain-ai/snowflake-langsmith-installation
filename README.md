@@ -110,6 +110,12 @@ uv run --no-project --with-requirements requirements.txt link.py link
 
 The wizard asks for your Snowflake account, username, non-admin analyst role, warehouse, sign-in method and the database named by your administrator. Open the private approval link and enter the browser confirmation code at the hidden prompt in the same terminal.
 
+To repeat browser approval for a demo with an already linked Snowflake user, run the following in a private terminal. Switching Snowflake roles preserves the user’s link. The wizard asks for confirmation, disconnects that user across sessions for the selected installation, verifies the disconnect, and starts fresh approval on the same connection.
+
+```bash
+uv run --python 3.14 --no-project --with-requirements requirements.txt link.py relink
+```
+
 Complete analyst settings in the environment or optional `.env.analyst` let you go straight to browser approval. For the separate `test` and `unlink` commands, supply the settings in [analyst.env.example](analyst.env.example). Use your own credentials and analyst role. The CLI disables secondary roles for the connection.
 
 Start linking **only in a private, unrecorded client that supports server-side parameter binding**, such as `link.py link` in an interactive terminal. Choose your canary or analyst role at the prompt, or supply it through `SNOWFLAKE_ROLE`. The browser approval must return to the original Snowflake session. Do not use shared accounts, pooled sessions, client-side parameter substitution or redirected output.
