@@ -8,13 +8,20 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlparse
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import installer_terminal as ui
-from snowflake_client import env, identifier, load_env, run, session, sql_str
+from snowflake_client import (
+    DEFAULT_DATABASE,
+    env,
+    identifier,
+    load_env,
+    run,
+    session,
+    sql_str,
+)
 
 DEFAULT_HOST = "https://api.smith.langchain.com"
-DEFAULT_DATABASE = "LANGSMITH_TEST"
 DEFAULT_INTEGRATION = "LANGSMITH_ACCESS"
 
 
@@ -90,7 +97,7 @@ def installation_from_env(command: str) -> Installation:
     connector, users, credential = "", (), ""
     if mode == "oauth" and command in ("install", "refresh", "print-sql"):
         connector = origin(
-            env("LS_CONNECTOR_HOST", "https://connector.example" if reference else None)
+            env("LS_CONNECTOR_HOST", None if command == "refresh" else DEFAULT_HOST)
         )
         users = federation_users(
             env("SF_FEDERATION_USERS", '["CANARY_USER"]' if reference else None)
@@ -129,6 +136,10 @@ def preflight(config: Installation) -> None:
     print("preflight OK")
 
 
+def quoted_user(user: str) -> str:
+    return '"' + user.replace('"', '""') + '"'
+
+
 def setup_statements(config: Installation, refresh: bool = False) -> list[str]:
     oauth = config.mode == "oauth"
     if refresh and not oauth:
@@ -164,7 +175,7 @@ def setup_statements(config: Installation, refresh: bool = False) -> list[str]:
         args = "sf_account STRING, sf_user STRING, sf_session STRING, nonce STRING, principal_id STRING"
         scans = []
         for user in config.users:
-            quoted = sql_str('"' + user.replace('"', '""') + '"')
+            quoted = sql_str(quoted_user(user))
             scans.append(f"""SELECT OBJECT_NAME, TAG_VALUE
   FROM TABLE({config.database}.INFORMATION_SCHEMA.TAG_REFERENCES({quoted}, 'USER'))
   WHERE TAG_DATABASE = '{config.database}' AND TAG_SCHEMA = 'PUBLIC' AND TAG_NAME = 'LS_PRINCIPAL_ID'
@@ -330,19 +341,23 @@ def teardown_statements(config: Installation) -> list[str]:
     return [f"DROP {obj};" for obj in objects]
 
 
-def guided_config() -> Installation:
+def guided_config(current_user: str) -> Installation:
     print("  Use the regional endpoints verified by your LangSmith operator.")
     print(
-        "  oauth uses each analyst’s permissions. shared-key gives callers the demo key’s access."
+        "  oauth       Each analyst links their own LangSmith account (default).\n"
+        "  shared-key  Choose this only for a configured LangSmith service key.\n"
+        "             Everyone who can call the Snowflake function gets the service key’s access."
     )
     mode = ui.ask("LangSmith access", "oauth", choices=("oauth", "shared-key"))
     host = ui.ask("API origin", DEFAULT_HOST, validate=origin)
     if mode == "oauth":
-        connector = ui.ask("Connector origin", validate=origin)
+        connector = ui.ask("Connector origin", DEFAULT_HOST, validate=origin)
         print(
             "  Enter one exact Snowflake user object name per line. Finish with an empty line."
         )
-        users = [ui.ask("Federation user", validate=user_name, verbatim=True)]
+        users = [
+            ui.ask("Federation user", current_user, validate=user_name, verbatim=True)
+        ]
         while user := ui.ask("Additional user", "", validate=user_name, verbatim=True):
             if user not in users:
                 users.append(user)
@@ -359,8 +374,38 @@ def guided_config() -> Installation:
         mode=mode,
         host=host,
         tenant_id=tenant_id,
-        credential=ui.ask("LangSmith API key", secret=True),
+        credential=ui.ask("LangSmith service key", secret=True),
     )
+
+
+def new_integration(cur) -> str:
+    from snowflake.connector import Error
+
+    print(
+        "  Each installation gets a new account-level integration for its own secret and network rule."
+    )
+    print(
+        "  To query an existing installation from another database, call its fully qualified query function."
+    )
+    suggested = DEFAULT_INTEGRATION
+    while True:
+        name = ui.ask("New integration", suggested, validate=identifier)
+        try:
+            cur.execute(
+                f"""SHOW INTEGRATIONS LIKE {sql_str(name)} ->> SELECT 1 FROM $1 WHERE "name" = {sql_str(name)} LIMIT 1"""
+            )
+        except Error as exc:
+            sys.exit(
+                "Could not check existing integrations"
+                + ui.snowflake_error(exc)
+                + ". Use an installer role that can inspect account integrations."
+            )
+        if cur.fetchone() is None:
+            return name
+        ui.problem(
+            f"{name} already exists. Enter an unused integration name for this installation."
+        )
+        suggested = None
 
 
 def guided_install() -> None:
@@ -371,7 +416,7 @@ def guided_install() -> None:
         ui.section(1, "Snowflake connection")
         cur, (account, user, role, warehouse) = ui.verified_session(stack)
         ui.section(2, "LangSmith configuration")
-        config = guided_config()
+        config = guided_config(user)
         ui.done("Configuration fields validated.")
         ui.section(3, "Review installation")
         print(
@@ -380,9 +425,7 @@ def guided_install() -> None:
         config = replace(
             config,
             database=ui.ask("Existing database", DEFAULT_DATABASE, validate=identifier),
-            integration=ui.ask(
-                "New integration", DEFAULT_INTEGRATION, validate=identifier
-            ),
+            integration=new_integration(cur),
         )
         print()
         rows = [
@@ -422,7 +465,23 @@ def guided_install() -> None:
     )
     if config.mode == "oauth":
         print(
-            "                    Provision each user’s identity tag, then run link.py link as the analyst."
+            "\n  1. As the administrator, check each user’s direct LS_PRINCIPAL_ID tag."
+        )
+        print(
+            "     For each untagged user, run their statement below. Keep any existing assignment."
+        )
+        for name in config.users:
+            print(
+                f"     ALTER USER {quoted_user(name)} SET TAG {config.schema}.LS_PRINCIPAL_ID = '{uuid4()}';"
+            )
+        print(
+            "\n  2. Grant the analyst role access to the public functions as described in the README."
+        )
+        print(
+            f"     Ask each analyst to run this in their own private terminal and select {config.database}:"
+        )
+        print(
+            "     uv run --no-project --with-requirements requirements.txt link.py link"
         )
 
 
@@ -441,7 +500,7 @@ def main() -> None:
     )
     for name, help_text in (
         ("refresh", "Update an existing OAuth installation"),
-        ("preflight", "Check LangSmith access for a shared-key demo"),
+        ("preflight", "Check LangSmith access for the configured service key"),
         ("print-sql", "Print redacted installation SQL for review"),
         ("print-teardown", "Print cleanup SQL for review"),
     ):

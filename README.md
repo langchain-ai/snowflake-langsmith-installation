@@ -20,12 +20,14 @@ The wizard reads your answers from the terminal. Press Enter to accept a display
 
 | Wizard step | What you’ll do |
 | --- | --- |
-| 1. Snowflake connection | Enter the account identifier, username, installer role and warehouse. Choose browser SSO, password with an MFA code, password, or a programmatic access token. The wizard verifies the session and shows the Snowflake identity. |
-| 2. LangSmith configuration | Verify the regional API origin. For per-user OAuth, enter the connector origin, exact Snowflake user object names (one per line), and installation secret. The isolated shared-key demo asks for an API key and an optional workspace UUID. |
+| 1. Snowflake connection | Enter the account identifier, username and installer role. Press Enter at Warehouse to use your Snowflake user’s default, or enter a warehouse your role can use. The wizard shows the active warehouse after sign-in and asks for one if the session has none. |
+| 2. LangSmith configuration | `oauth` is the default. The API and connector origins both default to `https://api.smith.langchain.com`. Confirm the approved origins for your region. The first federation user defaults to the authenticated Snowflake user object name. Accept it, replace it, or add other users. Choose `shared-key` only for a configured LangSmith service key. Everyone who can call the query function gets that key’s access. |
 | 3. Review installation | Select the existing database and new integration, then review the account, role, warehouse, target objects and LangSmith settings. Type `y` to authorize installation. Enter cancels. |
 | 4. Installing | Follow each successful Snowflake statement. The summary identifies the public query function. Inspect effective grants before provisioning users or linking an analyst. |
 
 Snowflake commits each DDL statement individually. If a step fails, inspect which objects were created before retrying or cleaning up. The installer checks future grants on the database and `PUBLIC` schema and permits only future table grants. Choose another isolated database if the check fails. Keep grants needed by other workloads in place. For an existing OAuth installation, use **refresh** below. When migrating from shared-key, revoke access to the old function and retire its key separately.
+
+**Using another database.** To join traces with tables in another database in the same account, call the existing function by its fully qualified name, for example `LANGSMITH_TEST.PUBLIC.LANGSMITH_QUERY`, with a role granted access to both. For an independent installation, choose a new account-level integration name such as `LANGSMITH_LEARNING_ACCESS`. Each installation creates a private secret and egress rule in its own database. A dedicated integration keeps those allowlists and each installation’s cleanup independent. [Snowflake external access integrations](https://docs.snowflake.com/en/developer-guide/external-network-access/creating-using-external-network-access)
 
 [setup.sql](setup.sql) and `setup.py print-sql` provide redacted SQL for review. Never substitute real credentials into a worksheet. To turn off terminal color, set `NO_COLOR=1`.
 
@@ -66,6 +68,8 @@ SELECT UUID_STRING();
 ALTER USER "Exact.User@Example.com" SET TAG LANGSMITH_TEST.PUBLIC.LS_PRINCIPAL_ID = '<fresh UUID returned above>';
 ```
 
+The wizard prints a ready-to-run `ALTER USER` statement with a fresh UUID for each listed user. Execute it only for a user who needs a new assignment. After granting the analyst role the public entry points below, ask the analyst to run `link.py link` in their own terminal and select the installed database.
+
 Use the actual object name (not login alias), exact case and SQL double-quote escaping. On every OAuth setup or refresh, specify the full `SF_FEDERATION_USERS` list. Adding or removing users requires an admin refresh. The owner-only secure view looks up [TAG_REFERENCES](https://docs.snowflake.com/en/sql-reference/functions/tag_references) with a literal quoted object name for each listed user; the wrappers select only the row for the actual `CURRENT_USER()`. The view matches the exact object name, installed tag and `MANUAL` assignment. Missing, inherited, legacy (`NONE`/NULL), invalid or inaccessible tags cannot be used. If the lookup is not supported under the canary role, stop: do not grant wider metadata or private-helper access to make it work.
 
 ### Grant preflight
@@ -87,9 +91,17 @@ GRANT USAGE ON FUNCTION LANGSMITH_TEST.PUBLIC.LANGSMITH_DISCONNECT() TO ROLE fed
 
 ## Query (analyst)
 
-In a **separate analyst checkout and process**, copy [analyst.env.example](analyst.env.example) to `.env.analyst`. Set your own Snowflake account, user, explicitly assigned non-admin role, warehouse and the installed database. Use your own Snowflake sign-in method as described above. Do not copy the admin `.env`, export an installer credential, or share an installer shell. `link.py` does not load the installer file; it disables secondary roles for its connection.
+From a **separate analyst checkout and private terminal**, run:
 
-Start linking **only in a private, unrecorded client that supports server-side parameter binding**, such as `link.py link` in an interactive terminal. Set `SNOWFLAKE_ROLE` to the canary or analyst role, not the installation role. Never start in a worksheet and finish in another client: the browser approval must return to the original session. Do not use shared accounts, pooled sessions, client-side parameter substitution or redirected output.
+```bash
+uv run --no-project --with-requirements requirements.txt link.py link
+```
+
+The wizard asks for your Snowflake account, username, non-admin analyst role, warehouse, sign-in method and the database named by your administrator. Open the private approval link and enter the browser confirmation code at the hidden prompt in the same terminal.
+
+Complete analyst settings in the environment or optional `.env.analyst` let you go straight to browser approval. For the separate `test` and `unlink` commands, supply the settings in [analyst.env.example](analyst.env.example). Use your own credentials and analyst role. The CLI disables secondary roles for the connection.
+
+Start linking **only in a private, unrecorded client that supports server-side parameter binding**, such as `link.py link` in an interactive terminal. Choose your canary or analyst role at the prompt, or supply it through `SNOWFLAKE_ROLE`. The browser approval must return to the original Snowflake session. Do not use shared accounts, pooled sessions, client-side parameter substitution or redirected output.
 
 1. In that client select `LANGSMITH_TEST.PUBLIC`, set `USE_CACHED_RESULT=FALSE` for the session, and execute `SELECT LANGSMITH_CONNECT()`. Open only the link you requested. Verify the regional sign-in host, organization and workspace before authorizing as yourself. Do not share the link.
 2. Enter the short-lived, single-use browser code at the client’s hidden prompt. On the same connection the Python connector (`paramstyle="qmark"`) calls `cur.execute("SELECT LANGSMITH_TEST.PUBLIC.LANGSMITH_CONFIRM(?)", (code,))`. Browser approval alone does not enable queries. Never enter someone else’s code or put a code in SQL text, a worksheet, a URL or a shell command. Binding keeps it out of SQL text but does not hide it from all privileged history or diagnostics.
@@ -137,9 +149,9 @@ Unlink while signed in as that user when possible. Disable the Snowflake user to
 
 The handler requests `text/event-stream` and maps each appended row to a Snowflake VARIANT using the current column names. It does not collect all result rows. Heartbeats are not rows. A server error, incomplete stream or truncated result fails the statement rather than treating a partial aggregate as complete. Streaming does not remove the server’s default 1,000-row / ~10 MB limits or guarantee the worksheet displays rows before the statement completes. Use distinct column aliases and put filters, time bounds, aggregates and limits in the **inner LangSmith SQL**: Snowflake cannot push predicates through the function.
 
-### Isolated shared-key demo (opt in)
+### Shared service key (opt in)
 
-For a single-user demo without a connector, install in a separate existing database with unused installation object names with `LS_AUTH_MODE=shared-key` and supply `LS_API_KEY` (and `LS_TENANT_ID` for an org-scoped key). Only the query entry point is installed. Everyone with its usage privilege gets the key’s LangSmith access; do not use this mode for per-user federation. `setup.py preflight` tests the key against the streaming endpoint before setup.
+Choose `shared-key` only for a configured LangSmith service key. Everyone who can call the Snowflake function gets the same access as the service key. This mode installs only the query entry point and needs no analyst linking. For unattended setup, set `LS_AUTH_MODE=shared-key` and inject the service key as `LS_API_KEY` (and `LS_TENANT_ID` for an org-scoped key). `setup.py preflight` tests the key against the streaming endpoint before setup.
 
 ## Northwind demo
 
